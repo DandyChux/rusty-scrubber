@@ -1,13 +1,8 @@
-<script lang="ts">
-	import * as Card from "$lib/components/ui/card";
-	import { Button } from "$lib/components/ui/button";
-	import { Badge } from "$lib/components/ui/badge";
-	import Separator from "$lib/components/ui/separator/separator.svelte";
-	import * as Tabs from "$lib/components/ui/tabs";
-
-	interface ProcessResult {
+<script module lang="ts">
+	export interface ProcessResult {
 		success: boolean;
 		scrubbed_data: string | null;
+		scrubbed_path: string | null;
 		scrubbed_preview: string | null;
 		file_name: string;
 		file_type: string;
@@ -19,6 +14,14 @@
 		};
 		error: string | null;
 	}
+</script>
+
+<script lang="ts">
+	import * as Card from "$lib/components/ui/card";
+	import { Button } from "$lib/components/ui/button";
+	import { Badge } from "$lib/components/ui/badge";
+	import Separator from "$lib/components/ui/separator/separator.svelte";
+	import * as Tabs from "$lib/components/ui/tabs";
 
 	type Props = {
 		results: ProcessResult[];
@@ -239,6 +242,37 @@
 													{type}: {count}
 												</Badge>
 											{/each}
+										</div>
+									</div>
+								{:else if result.stats.total_pii_found > 0}
+									<div
+										class="mb-6 p-4 bg-muted/50 border border-muted rounded-lg flex items-start space-x-3"
+									>
+										<svg
+											xmlns="http://www.w3.org/2000/svg"
+											class="h-5 w-5 text-muted-foreground mt-0.5 shrink-0"
+											viewBox="0 0 20 20"
+											fill="currentColor"
+										>
+											<path
+												fill-rule="evenodd"
+												d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z"
+												clip-rule="evenodd"
+											/>
+										</svg>
+										<div>
+											<p class="text-sm font-medium">
+												PII Successfully Scrubbed
+											</p>
+											<p
+												class="text-sm text-muted-foreground mt-1"
+											>
+												Found {result.stats
+													.total_pii_found} items. Detailed
+												breakdown by type is intentionally
+												disabled for files over 10MB to guarantee
+												maximum processing speed.
+											</p>
 										</div>
 									</div>
 								{:else}

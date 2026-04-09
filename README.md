@@ -44,7 +44,7 @@ Klaro scans CSV, Excel (`.xlsx`, `.xls`), text, and JSON files for sensitive dat
 
 ## AI-Powered Name Detection
 
-Klaro bundles a **DistilBERT NER model** (~261 MB) from Hugging Face ([elastic/distilbert-base-cased-finetuned-conll03-english](https://huggingface.co/elastic/distilbert-base-cased-finetuned-conll03-english)) to detect person names, organizations, and locations that regex alone can't catch. Inference runs via [Candle](https://github.com/huggingface/candle) with **Metal GPU acceleration on Apple Silicon** and CPU on other platforms.
+Klaro bundles a **DistilBERT NER model** (~261 MB) from Hugging Face ([ab-ai/pii_model](https://huggingface.co/ab-ai/pii_model)) to detect person names, organizations, and locations that regex alone can't catch. Inference runs via [Candle](https://github.com/huggingface/candle) with **Metal GPU acceleration on Apple Silicon** and CPU on other platforms.
 
 ## Supported File Formats
 

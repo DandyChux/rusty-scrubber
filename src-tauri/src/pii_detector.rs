@@ -3,7 +3,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum PiiType {
@@ -113,17 +113,18 @@ static DRIVERS_LICENSE_REGEX: LazyLock<Regex> =
 
 pub const NER_BATCH_SIZE: usize = 128;
 
+#[derive(Clone)]
 pub struct PiiDetector {
     enabled_types: Vec<PiiType>,
     /// Cache for NER results - avoids re-running the model for duplicate text
-    ner_cache: RwLock<HashMap<String, Vec<PiiMatch>>>,
+    ner_cache: Arc<RwLock<HashMap<String, Vec<PiiMatch>>>>,
 }
 
 impl PiiDetector {
     pub fn new(enabled_types: Vec<PiiType>) -> Self {
         Self {
             enabled_types,
-            ner_cache: RwLock::new(HashMap::new()),
+            ner_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -197,27 +198,43 @@ impl PiiDetector {
                             for entity in entities {
                                 // Map NER entity types to PII types
                                 let pii_type = match entity.entity_type {
-                                    NerEntityType::Person
+                                    // Names
+                                    NerEntityType::FirstName
+                                    | NerEntityType::LastName
+                                    | NerEntityType::MiddleName
+                                    | NerEntityType::Prefix
                                         if self.enabled_types.contains(&PiiType::Name) =>
                                     {
                                         Some(PiiType::Name)
                                     }
-                                    NerEntityType::Location
+
+                                    // Addresses
+                                    NerEntityType::Street
+                                    | NerEntityType::SecondaryAddress
+                                    | NerEntityType::City
+                                    | NerEntityType::State
+                                    | NerEntityType::County
+                                    | NerEntityType::ZipCode
+                                    | NerEntityType::BuildingNumber
                                         if self.enabled_types.contains(&PiiType::Address) =>
                                     {
                                         Some(PiiType::Address)
                                     }
-                                    NerEntityType::Organization
+
+                                    // Organizations
+                                    NerEntityType::CompanyName
                                         if self.enabled_types.contains(&PiiType::Organization) =>
                                     {
                                         Some(PiiType::Organization)
                                     }
+
+                                    // Everything else (email, phone, SSN, etc.) is handled by regex
                                     _ => None,
                                 };
 
                                 if let Some(pii_type) = pii_type {
                                     // Only include confident predictions
-                                    if entity.confidence >= 0.70 {
+                                    if entity.confidence >= 0.45 {
                                         ner_matches.push(PiiMatch {
                                             pii_type,
                                             value: entity.text,
@@ -337,27 +354,44 @@ impl PiiDetector {
                                 .into_iter()
                                 .filter_map(|entity| {
                                     let pii_type = match entity.entity_type {
-                                        NerEntityType::Person
+                                        // Names
+                                        NerEntityType::FirstName
+                                        | NerEntityType::LastName
+                                        | NerEntityType::MiddleName
+                                        | NerEntityType::Prefix
                                             if self.enabled_types.contains(&PiiType::Name) =>
                                         {
                                             Some(PiiType::Name)
                                         }
-                                        NerEntityType::Location
+
+                                        // Addresses
+                                        NerEntityType::Street
+                                        | NerEntityType::SecondaryAddress
+                                        | NerEntityType::City
+                                        | NerEntityType::State
+                                        | NerEntityType::County
+                                        | NerEntityType::ZipCode
+                                        | NerEntityType::BuildingNumber
                                             if self.enabled_types.contains(&PiiType::Address) =>
                                         {
                                             Some(PiiType::Address)
                                         }
-                                        NerEntityType::Organization
+
+                                        // Organizations
+                                        NerEntityType::CompanyName
                                             if self
                                                 .enabled_types
                                                 .contains(&PiiType::Organization) =>
                                         {
                                             Some(PiiType::Organization)
                                         }
+
+                                        // Everything else (email, phone, SSN, etc.) is handled by regex
                                         _ => None,
                                     };
+
                                     pii_type.and_then(|pt| {
-                                        (entity.confidence >= 0.70).then_some(PiiMatch {
+                                        (entity.confidence >= 0.45).then_some(PiiMatch {
                                             pii_type: pt,
                                             value: entity.text,
                                             start: entity.start,

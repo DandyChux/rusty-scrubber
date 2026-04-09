@@ -1,7 +1,24 @@
+<script lang="ts" module>
+	export interface SupportedFormat {
+		extension: string;
+		name: string;
+		mime_type: string;
+	}
+
+	export interface UploadedFile {
+		name: string;
+		size: number;
+		type: string;
+		path: string;
+	}
+</script>
+
 <script lang="ts">
 	import * as Card from "$lib/components/ui/card";
 	import { Button } from "$lib/components/ui/button";
 	import { Badge } from "$lib/components/ui/badge";
+	import { open } from "@tauri-apps/plugin-dialog";
+	import { invoke } from "@tauri-apps/api/core";
 
 	type Props = {
 		supportedFormats: SupportedFormat[];
@@ -10,21 +27,7 @@
 
 	let { supportedFormats = [], onFilesSelected }: Props = $props();
 
-	interface SupportedFormat {
-		extension: string;
-		name: string;
-		mime_type: string;
-	}
-
-	interface UploadedFile {
-		name: string;
-		size: number;
-		type: string;
-		data: string;
-	}
-
 	let isDragging = $state(false);
-	let fileInput: HTMLInputElement;
 
 	function handleDragOver(e: DragEvent) {
 		e.preventDefault();
@@ -40,57 +43,48 @@
 		e.preventDefault();
 		isDragging = false;
 
-		const files = e.dataTransfer?.files;
-		if (files) {
-			await processFiles(files);
-		}
+		await openFileDialog();
 	}
 
-	async function handleFileSelect(e: Event) {
-		const target = e.target as HTMLInputElement;
-		if (target.files) {
-			await processFiles(target.files);
-		}
-	}
+	async function openFileDialog() {
+		const extensions = supportedFormats.map((f) => f.extension);
 
-	async function processFiles(fileList: FileList) {
-		const processed: UploadedFile[] = [];
+		const selected = await open({
+			multiple: true,
+			filters: [
+				{
+					name: "Supported Files",
+					extensions,
+				},
+			],
+		});
 
-		for (let i = 0; i < fileList.length; i++) {
-			const file = fileList[i];
-			const data = await readFileAsBase64(file);
-			processed.push({
-				name: file.name,
-				size: file.size,
-				type: file.type,
-				data,
-			});
-		}
+		if (!selected) return;
+
+		const paths = Array.isArray(selected) ? selected : [selected];
+
+		const processed: UploadedFile[] = await Promise.all(
+			paths.map(async (filePath) => {
+				const fileName =
+					filePath.split("/").pop() ||
+					filePath.split("\\").pop() ||
+					filePath;
+
+				const info = await invoke<{ size: number }>("get_file_info", {
+					filePath,
+				});
+
+				return {
+					name: fileName,
+					size: info.size,
+					type: "",
+					path: filePath,
+				};
+			}),
+		);
 
 		onFilesSelected(processed);
 	}
-
-	function readFileAsBase64(file: File): Promise<string> {
-		return new Promise((resolve, reject) => {
-			const reader = new FileReader();
-			reader.onload = () => {
-				const result = reader.result as string;
-				// Remove the data URL prefix (e.g., "data:text/csv;base64,")
-				const base64 = result.split(",")[1];
-				resolve(base64);
-			};
-			reader.onerror = reject;
-			reader.readAsDataURL(file);
-		});
-	}
-
-	function openFileDialog() {
-		fileInput.click();
-	}
-
-	let acceptedExtensions = $derived(
-		supportedFormats.map((f) => `.${f.extension}`).join(","),
-	);
 </script>
 
 <Card.Root>
@@ -114,15 +108,6 @@
 			tabindex="0"
 			onkeypress={(e) => e.key === "Enter" && openFileDialog()}
 		>
-			<input
-				type="file"
-				bind:this={fileInput}
-				onchange={handleFileSelect}
-				accept={acceptedExtensions}
-				multiple
-				class="hidden"
-			/>
-
 			<div class="flex flex-col items-center space-y-4">
 				<div
 					class="w-16 h-16 bg-primary/10 rounded-full flex items-center justify-center"

@@ -1,23 +1,28 @@
+<script lang="ts" module>
+	export interface PiiTypeInfo {
+		id: string;
+		name: string;
+		description: string;
+		available_in_lite: boolean;
+	}
+</script>
+
 <script lang="ts">
 	import { Checkbox } from "$lib/components/ui/checkbox";
 	import { Label } from "$lib/components/ui/label";
 	import { Button } from "$lib/components/ui/button";
 	import { Badge } from "./ui/badge";
 
-	interface PiiTypeInfo {
-		id: string;
-		name: string;
-		description: string;
-		available_in_lite: boolean;
-	}
-
 	type Props = {
 		piiTypes: PiiTypeInfo[];
 		selected: string[];
 		onChange: (types: string[]) => void;
+		regexOnly: boolean;
+		onRegexChange: (v: boolean) => void;
 	};
 
-	let { piiTypes, selected, onChange }: Props = $props();
+	let { piiTypes, selected, onChange, regexOnly, onRegexChange }: Props =
+		$props();
 
 	let availableTypes = $derived(piiTypes.filter((t) => t.available_in_lite));
 	let selectedAvailableCount = $derived(
@@ -51,6 +56,23 @@
 </script>
 
 <div class="space-y-4">
+	<button
+		class="flex items-start space-x-3 p-3 rounded-lg border transition-all text-left w-full mb-4 {regexOnly
+			? 'border-primary bg-primary/5 hover:bg-primary/10'
+			: 'border-border hover:border-primary/30 hover:bg-muted/50'}"
+		onclick={() => onRegexChange(!regexOnly)}
+	>
+		<Checkbox checked={regexOnly} class="mt-0.5" />
+		<div class="flex-1 min-w-0">
+			<Label class="text-sm font-medium cursor-pointer"
+				>Fast Mode (Regex Only)</Label
+			>
+			<p class="text-xs text-muted-foreground mt-0.5">
+				Recommended for files &gt; 100MB
+			</p>
+		</div>
+	</button>
+
 	<div class="flex items-center justify-between">
 		<p class="text-sm text-muted-foreground">
 			{selectedAvailableCount} of {availableTypes.length} selected

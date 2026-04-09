@@ -3,9 +3,16 @@
 	import { save } from "@tauri-apps/plugin-dialog";
 	import { writeFile } from "@tauri-apps/plugin-fs";
 	import { onDestroy, onMount, tick } from "svelte";
-	import FileUpload from "$lib/components/file-upload.svelte";
-	import PiiOptions from "$lib/components/pii-options.svelte";
-	import ResultsPanel from "$lib/components/results-panel.svelte";
+	import FileUpload, {
+		type SupportedFormat,
+		type UploadedFile,
+	} from "$lib/components/file-upload.svelte";
+	import PiiOptions, {
+		type PiiTypeInfo,
+	} from "$lib/components/pii-options.svelte";
+	import ResultsPanel, {
+		type ProcessResult,
+	} from "$lib/components/results-panel.svelte";
 	import ScrubMethodSelect from "$lib/components/scrub-method-select.svelte";
 	import Header from "$lib/components/header.svelte";
 	import { Button } from "$lib/components/ui/button";
@@ -14,13 +21,7 @@
 	import * as Alert from "$lib/components/ui/alert";
 	import Progress from "$lib/components/ui/progress/progress.svelte";
 	import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-
-	interface PiiTypeInfo {
-		id: string;
-		name: string;
-		description: string;
-		available_in_lite: boolean;
-	}
+	import { ModeWatcher } from "mode-watcher";
 
 	interface VersionInfo {
 		version_name: string;
@@ -39,34 +40,6 @@
 		};
 	}
 
-	interface SupportedFormat {
-		extension: string;
-		name: string;
-		mime_type: string;
-	}
-
-	interface ProcessResult {
-		success: boolean;
-		scrubbed_data: string | null;
-		scrubbed_preview: string | null;
-		file_name: string;
-		file_type: string;
-		stats: {
-			total_pii_found: number;
-			pii_by_type: Record<string, number>;
-			rows_affected: number;
-			cells_affected: number;
-		};
-		error: string | null;
-	}
-
-	interface UploadedFile {
-		name: string;
-		size: number;
-		type: string;
-		data: string; // base64
-	}
-
 	interface ProgressPayload {
 		phase: string;
 		rows_processed: number;
@@ -79,6 +52,7 @@
 	let supportedFormats = $state<SupportedFormat[]>([]);
 	let selectedPiiTypes = $state<string[]>([]);
 	let scrubMethod = $state<string>("mask");
+	let regexOnly = $state(false);
 	let uploadedFiles = $state<UploadedFile[]>([]);
 	let results = $state<ProcessResult[]>([]);
 	let isProcessing = $state<boolean>(false);
@@ -225,10 +199,11 @@
 
 				const result = await invoke<ProcessResult>("process_file", {
 					request: {
-						file_data: file.data,
+						file_path: file.path,
 						file_name: file.name,
 						pii_types: selectedPiiTypes,
 						scrub_method: scrubMethod,
+						regex_only: regexOnly,
 					},
 				});
 
@@ -292,8 +267,6 @@
 	}
 
 	async function downloadFile(result: ProcessResult) {
-		if (!result.scrubbed_data) return;
-
 		try {
 			// Open save dialog
 			const filePath = await save({
@@ -306,13 +279,21 @@
 				],
 			});
 
-			if (filePath) {
+			if (!filePath) return;
+
+			if (result.scrubbed_path) {
+				// Large file: tell Rust to copy the temp file to the destination
+				await invoke("save_scrubbed_file", {
+					sourcePath: result.scrubbed_path,
+					destinationPath: filePath,
+				});
+			} else if (result.scrubbed_data) {
+				// Small files: decode base64
 				const binaryString = atob(result.scrubbed_data);
 				const bytes = new Uint8Array(binaryString.length);
 				for (let i = 0; i < binaryString.length; i++) {
 					bytes[i] = binaryString.charCodeAt(i);
 				}
-
 				await writeFile(filePath, bytes);
 			}
 		} catch (e) {
@@ -627,6 +608,8 @@
 							{piiTypes}
 							selected={selectedPiiTypes}
 							onChange={handlePiiTypesChange}
+							{regexOnly}
+							onRegexChange={(v) => (regexOnly = v)}
 						/>
 					</Card.Content>
 				</Card.Root>
@@ -680,7 +663,19 @@
 										<p
 											class="text-xs text-muted-foreground"
 										>
-											{(file.size / 1024).toFixed(1)} KB
+											{#if file.size >= 1024 * 1024 * 1024}
+												{(
+													file.size /
+													(1024 * 1024 * 1024)
+												).toFixed(2)} GB
+											{:else if file.size >= 1024 * 1024}
+												{(
+													file.size /
+													(1024 * 1024)
+												).toFixed(1)} MB
+											{:else}
+												{(file.size / 1024).toFixed(1)} KB
+											{/if}
 										</p>
 									</div>
 								</div>
@@ -761,3 +756,4 @@
 		{/if}
 	</main>
 </div>
+<ModeWatcher />

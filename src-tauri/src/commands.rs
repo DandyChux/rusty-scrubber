@@ -2,13 +2,17 @@ use crate::file_parser::{FileContent, FileParser, FileType, TabularData, content
 use crate::license::VersionLimits;
 use crate::pii_detector::{PiiDetector, PiiMatch, PiiType};
 use crate::scrubber::{ScrubConfig, ScrubMethod, Scrubber};
-use crate::streaming::{ProcessingProgress, ProcessingStats as StreamingStats, StreamingProcessor};
+use crate::streaming::{
+    ProcessingProgress, ProcessingStats as StreamingStats, StreamingProcessor, TempFile,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use luxpool::{DynamicQueue, ThreadPool};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use tauri::Emitter;
+use std::sync::{Arc, mpsc};
+use tauri::{Emitter, Manager};
 
 // Threshold for using streaming vs in-memory processing (10 MB)
 const STREAMING_THRESHOLD: usize = 10 * 1024 * 1024;
@@ -22,16 +26,18 @@ static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProcessRequest {
-    pub file_data: String, // Base64 encoded
+    pub file_path: String,
     pub file_name: String,
     pub pii_types: Vec<String>,
     pub scrub_method: String,
+    pub regex_only: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProcessResult {
     pub success: bool,
-    pub scrubbed_data: Option<String>, // Base64 encoded
+    pub scrubbed_data: Option<String>, // Base64 encoded (small files)
+    pub scrubbed_path: Option<String>, // Path to scrubbed file on disk (large files)
     pub scrubbed_preview: Option<String>,
     pub file_name: String,
     pub file_type: String,
@@ -63,6 +69,11 @@ pub struct SupportedFormat {
     pub extension: String,
     pub name: String,
     pub mime_type: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FileInfo {
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +186,83 @@ fn get_file_extension(filename: &str) -> String {
         .to_lowercase()
 }
 
+/// Column indices where the header strongly suggests the column contains person names
+pub(crate) fn detect_name_columns(headers: &Option<Vec<String>>) -> Vec<usize> {
+    let patterns = [
+        "name",
+        "full name",
+        "first name",
+        "last name",
+        "firstname",
+        "lastname",
+        "fullname",
+        "employee name",
+        "customer name",
+        "patient name",
+        "client name",
+        "contact name",
+        "person",
+        "author",
+        "recipient",
+        "sender",
+        "middle name",
+        "middlename",
+        "given name",
+        "surname",
+        "givenname",
+    ];
+    detect_columns_by_header(headers, &patterns)
+}
+
+/// Column indices where the header strongly suggests the column contains addresses
+pub(crate) fn detect_address_columns(headers: &Option<Vec<String>>) -> Vec<usize> {
+    let patterns = [
+        "address",
+        "street",
+        "street address",
+        "home address",
+        "mailing address",
+        "billing address",
+        "shipping address",
+        "residential address",
+    ];
+    detect_columns_by_header(headers, &patterns)
+}
+
+/// Column indices where the header strongly suggests the column contains organization names
+pub(crate) fn detect_org_columns(headers: &Option<Vec<String>>) -> Vec<usize> {
+    let patterns = [
+        "company",
+        "organization",
+        "organisation",
+        "employer",
+        "company name",
+        "org",
+        "org name",
+        "business",
+        "business name",
+        "firm",
+    ];
+    detect_columns_by_header(headers, &patterns)
+}
+
+fn detect_columns_by_header(headers: &Option<Vec<String>>, patterns: &[&str]) -> Vec<usize> {
+    let mut indices = Vec::new();
+    if let Some(headers) = headers {
+        for (i, header) in headers.iter().enumerate() {
+            let lower = header.to_lowercase();
+            let trimmed = lower.trim();
+            if patterns
+                .iter()
+                .any(|p| trimmed == *p || trimmed.contains(p))
+            {
+                indices.push(i);
+            }
+        }
+    }
+    indices
+}
+
 fn process_tabular(
     detector: &PiiDetector,
     scrubber: &Scrubber,
@@ -183,12 +271,10 @@ fn process_tabular(
 ) -> Result<(FileContent, ScrubStats), String> {
     let total_rows = data.rows.len();
     let ner_enabled = detector.uses_ner();
-    let separator = " | ";
 
     let num_workers = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8);
+        .unwrap_or(4);
 
     let mut stats = ScrubStats::default();
     let mut pii_counts: HashMap<String, usize> = HashMap::new();
@@ -217,6 +303,11 @@ fn process_tabular(
         ));
     }
 
+    // Detect columns where headers indicate PII content
+    // let name_columns = detect_name_columns(&data.headers);
+    // let address_columns = detect_address_columns(&data.headers);
+    // let org_columns = detect_org_columns(&data.headers);
+
     // ================================================================
     // Phase 1: Parallel regex detection + NER row preparation
     // ================================================================
@@ -227,47 +318,69 @@ fn process_tabular(
         cell_offsets: Vec<(usize, usize)>,
     }
 
-    let chunk_size = (total_rows + num_workers - 1) / num_workers;
+    let pool = app_handle
+        .expect("AppHandle required for luxpool pool")
+        .state::<ThreadPool>()
+        .inner();
 
-    let row_preps: Vec<RowPrep> = std::thread::scope(|s| {
-        let (tx, rx) = mpsc::channel::<(usize, Vec<RowPrep>)>();
+    let separator = " | ";
 
-        for (chunk_idx, chunk) in data.rows.chunks(chunk_size).enumerate() {
-            let tx = tx.clone();
+    let chunk_size = 500;
+    let mut batch_indices = Vec::new();
+    for start in (0..total_rows).step_by(chunk_size) {
+        let end = (start + chunk_size).min(total_rows);
+        batch_indices.push((start, end));
+    }
+
+    let queue = Arc::new(DynamicQueue::new(batch_indices));
+    let (tx, rx) = mpsc::channel();
+
+    pool.scope(|s| {
+        for _ in 0..num_workers {
+            let queue_clone = Arc::clone(&queue);
+            let tx_clone = tx.clone();
+
+            // Let the scope handle natural borrowing!
             s.spawn(move || {
-                let mut preps = Vec::with_capacity(chunk.len());
-                for row in chunk {
-                    let cell_regex_matches: Vec<Vec<PiiMatch>> =
-                        row.iter().map(|cell| detector.detect_regex(cell)).collect();
+                while let Some((start, end)) = queue_clone.pop() {
+                    let mut preps = Vec::with_capacity(end - start);
 
-                    let mut joined = String::new();
-                    let mut cell_offsets = Vec::with_capacity(row.len());
-                    if ner_enabled {
-                        for (idx, cell) in row.iter().enumerate() {
-                            if idx > 0 {
-                                joined.push_str(separator)
+                    for row in &data.rows[start..end] {
+                        let cell_regex_matches: Vec<Vec<PiiMatch>> =
+                            row.iter().map(|cell| detector.detect_regex(cell)).collect();
+
+                        let mut joined = String::new();
+                        let mut cell_offsets = Vec::with_capacity(row.len());
+
+                        if detector.uses_ner() {
+                            for (idx, cell) in row.iter().enumerate() {
+                                if idx > 0 {
+                                    joined.push_str(separator)
+                                }
+                                let start_idx = joined.len();
+                                joined.push_str(cell);
+                                cell_offsets.push((start_idx, joined.len()));
                             }
-                            let start = joined.len();
-                            joined.push_str(cell);
-                            cell_offsets.push((start, joined.len()));
                         }
+
+                        preps.push(RowPrep {
+                            cell_regex_matches,
+                            joined_string: joined,
+                            cell_offsets,
+                        });
                     }
 
-                    preps.push(RowPrep {
-                        cell_regex_matches,
-                        joined_string: joined,
-                        cell_offsets,
-                    });
+                    let _ = tx_clone.send((start, preps));
                 }
-                let _ = tx.send((chunk_idx, preps));
             });
         }
-        drop(tx);
-
-        let mut chunks: Vec<(usize, Vec<RowPrep>)> = rx.iter().collect();
-        chunks.sort_by_key(|(idx, _)| *idx);
-        chunks.into_iter().flat_map(|(_, preps)| preps).collect()
     });
+
+    drop(tx);
+
+    let mut chunks: Vec<(usize, Vec<RowPrep>)> = rx.iter().collect();
+    chunks.sort_by_key(|(start_idx, _)| *start_idx);
+    let row_preps: Vec<RowPrep> = chunks.into_iter().flat_map(|(_, preps)| preps).collect();
 
     if is_cancelled() {
         return Err("Processing cancelled".to_string());
@@ -337,7 +450,7 @@ fn process_tabular(
     // ================================================================
 
     struct ChunkResult {
-        chunk_idx: usize,
+        chunk_start: usize,
         scrubbed_rows: Vec<Vec<String>>,
         total_pii_found: usize,
         pii_counts: HashMap<String, usize>,
@@ -345,99 +458,110 @@ fn process_tabular(
         cells_affected: usize,
     }
 
-    let scrub_results: Vec<ChunkResult> = std::thread::scope(|s| {
-        let (tx, rx) = mpsc::channel::<ChunkResult>();
+    // Create the micro-batch indices again
+    let mut phase3_indices = Vec::new();
+    for start in (0..total_rows).step_by(chunk_size) {
+        let end = (start + chunk_size).min(total_rows);
+        phase3_indices.push((start, end));
+    }
 
-        let num_chunks = data.rows.chunks(chunk_size).len();
-        for chunk_idx in 0..num_chunks {
-            let start = chunk_idx * chunk_size;
-            let end = (start + chunk_size).min(total_rows);
+    // Setup Queue and Channel
+    let scrub_queue = Arc::new(DynamicQueue::new(phase3_indices));
+    let (tx_scrub, rx_scrub) = mpsc::channel::<ChunkResult>();
 
-            let row_slice = &data.rows[start..end];
-            let prep_slice = &row_preps[start..end];
-            let ner_slice = &ner_results[start..end];
-            let tx = tx.clone();
+    // Dispatch the workers
+    pool.scope(|s| {
+        for _ in 0..num_workers {
+            let queue_clone = Arc::clone(&scrub_queue);
+            let tx_clone = tx_scrub.clone();
+
+            // We borrow the local buffers cleanly into the scoped threads
+            let rows_ref = &data.rows;
+            let preps_ref = &row_preps;
+            let ner_ref = &ner_results;
 
             s.spawn(move || {
-                let mut scrubbed_rows = Vec::with_capacity(end - start);
-                let mut local_pii_found = 0usize;
-                let mut local_pii_counts: HashMap<String, usize> = HashMap::new();
-                let mut local_rows_affected = 0usize;
-                let mut local_cells_affected = 0usize;
+                while let Some((start, end)) = queue_clone.pop() {
+                    let mut scrubbed_rows = Vec::with_capacity(end - start);
+                    let mut local_pii_found = 0usize;
+                    let mut local_pii_counts: HashMap<String, usize> = HashMap::new();
+                    let mut local_rows_affected = 0usize;
+                    let mut local_cells_affected = 0usize;
 
-                for ((row, prep), ner_matches) in row_slice
-                    .iter()
-                    .zip(prep_slice.iter())
-                    .zip(ner_slice.iter())
-                {
-                    // Map NER matches from joined string back to individual cells
-                    let mut cell_ner: Vec<Vec<PiiMatch>> = vec![Vec::new(); row.len()];
-                    if ner_enabled {
-                        for nm in ner_matches {
-                            for (ci, &(cs, ce)) in prep.cell_offsets.iter().enumerate() {
-                                if nm.start >= cs && nm.end <= ce {
-                                    cell_ner[ci].push(PiiMatch {
-                                        pii_type: nm.pii_type.clone(),
-                                        value: nm.value.clone(),
-                                        start: nm.start - cs,
-                                        end: nm.end - cs,
-                                    });
-                                    break;
+                    for ((row, prep), ner_matches) in rows_ref[start..end]
+                        .iter()
+                        .zip(preps_ref[start..end].iter())
+                        .zip(ner_ref[start..end].iter())
+                    {
+                        let mut cell_ner: Vec<Vec<PiiMatch>> = vec![Vec::new(); row.len()];
+                        if ner_enabled {
+                            for nm in ner_matches {
+                                for (ci, &(cs, ce)) in prep.cell_offsets.iter().enumerate() {
+                                    if nm.start >= cs && nm.end <= ce {
+                                        cell_ner[ci].push(PiiMatch {
+                                            pii_type: nm.pii_type.clone(),
+                                            value: nm.value.clone(),
+                                            start: nm.start - cs,
+                                            end: nm.end - cs,
+                                        });
+                                        break;
+                                    }
                                 }
                             }
                         }
+
+                        let mut row_had_pii = false;
+                        let scrubbed_row: Vec<String> = row
+                            .iter()
+                            .enumerate()
+                            .map(|(ci, cell)| {
+                                let mut all = prep.cell_regex_matches[ci].clone();
+                                all.extend(cell_ner[ci].clone());
+                                all.sort_by_key(|m| m.start);
+                                let all = PiiDetector::dedup_overlapping(all);
+
+                                if !all.is_empty() {
+                                    row_had_pii = true;
+                                    local_cells_affected += 1;
+                                }
+                                local_pii_found += all.len();
+                                for m in &all {
+                                    *local_pii_counts
+                                        .entry(m.pii_type.display_name().to_string())
+                                        .or_insert(0) += 1;
+                                }
+                                scrubber.scrub_text(cell, &all)
+                            })
+                            .collect();
+
+                        if row_had_pii {
+                            local_rows_affected += 1;
+                        }
+                        scrubbed_rows.push(scrubbed_row);
                     }
 
-                    let mut row_had_pii = false;
-                    let scrubbed_row: Vec<String> = row
-                        .iter()
-                        .enumerate()
-                        .map(|(ci, cell)| {
-                            let mut all = prep.cell_regex_matches[ci].clone();
-                            all.extend(cell_ner[ci].clone());
-                            all.sort_by_key(|m| m.start);
-                            let all = PiiDetector::dedup_overlapping(all);
-
-                            if !all.is_empty() {
-                                row_had_pii = true;
-                                local_cells_affected += 1;
-                            }
-                            local_pii_found += all.len();
-                            for m in &all {
-                                *local_pii_counts
-                                    .entry(m.pii_type.display_name().to_string())
-                                    .or_insert(0) += 1;
-                            }
-                            scrubber.scrub_text(cell, &all)
-                        })
-                        .collect();
-
-                    if row_had_pii {
-                        local_rows_affected += 1;
-                    }
-                    scrubbed_rows.push(scrubbed_row);
+                    let _ = tx_clone.send(ChunkResult {
+                        chunk_start: start,
+                        scrubbed_rows,
+                        total_pii_found: local_pii_found,
+                        pii_counts: local_pii_counts,
+                        rows_affected: local_rows_affected,
+                        cells_affected: local_cells_affected,
+                    });
                 }
-
-                let _ = tx.send(ChunkResult {
-                    chunk_idx,
-                    scrubbed_rows,
-                    total_pii_found: local_pii_found,
-                    pii_counts: local_pii_counts,
-                    rows_affected: local_rows_affected,
-                    cells_affected: local_cells_affected,
-                });
             });
         }
-        drop(tx);
-
-        let mut results: Vec<ChunkResult> = rx.iter().collect();
-        results.sort_by_key(|r| r.chunk_idx);
-        results
     });
+
+    drop(tx_scrub);
+
+    // Reassemble the final results
+    let mut scrub_chunks: Vec<ChunkResult> = rx_scrub.iter().collect();
+    scrub_chunks.sort_by_key(|c| c.chunk_start);
 
     // Reassemble results in order
     let mut scrubbed_rows: Vec<Vec<String>> = Vec::with_capacity(total_rows);
-    for chunk in scrub_results {
+    for chunk in scrub_chunks {
         scrubbed_rows.extend(chunk.scrubbed_rows);
         stats.total_pii_found += chunk.total_pii_found;
         stats.rows_affected += chunk.rows_affected;
@@ -483,99 +607,264 @@ fn process_text(
     }
 
     let mut stats = ScrubStats::default();
-    let mut pii_counts: HashMap<String, usize> = HashMap::new();
     let ner_enabled = detector.uses_ner();
+    let line_count = text.lines().count();
 
-    // Emit initial progress
-    if let Some(handle) = app_handle {
-        let _ = handle.emit(
-            "processing-progress",
-            ProgressPayload {
-                phase: "scanning".to_string(),
-                rows_processed: 0,
-                total_rows: 1,
-                pii_found: 0,
-                percent: 10.0,
-            },
-        );
-    }
+    // ----------------------------------------------------------------
+    // Choose serial vs parallel based on line count + app_handle
+    // ----------------------------------------------------------------
+    if line_count <= 500 || app_handle.is_none() {
+        // ============================================================
+        // Serial path (small texts or no app_handle)
+        // ============================================================
+        let mut pii_counts: HashMap<String, usize> = HashMap::new();
 
-    // Phase 1: Regex detection
-    let mut matches = detector.detect_regex(text);
-
-    if is_cancelled() {
-        return Err("Processing cancelled".to_string());
-    }
-
-    if let Some(handle) = app_handle {
-        let _ = handle.emit(
-            "processing-progress",
-            ProgressPayload {
-                phase: "regex_complete".to_string(),
-                rows_processed: 1,
-                total_rows: 1,
-                pii_found: matches.len(),
-                percent: 40.0,
-            },
-        );
-    }
-
-    // Phase 2: NER detection (if enabled)
-    if ner_enabled {
+        // Emit initial progress
         if let Some(handle) = app_handle {
             let _ = handle.emit(
                 "processing-progress",
                 ProgressPayload {
-                    phase: "ner_scanning".to_string(),
+                    phase: "scanning".to_string(),
                     rows_processed: 0,
                     total_rows: 1,
-                    pii_found: matches.len(),
-                    percent: 50.0,
+                    pii_found: 0,
+                    percent: 10.0,
                 },
             );
         }
 
-        let ner_results = detector.detect_ner(&[text]);
-        if !ner_results.is_empty() {
-            matches.extend(ner_results.into_iter().next().unwrap_or_default());
+        // Phase 1: Regex detection
+        let mut matches = detector.detect_regex(text);
+
+        if is_cancelled() {
+            return Err("Processing cancelled".to_string());
         }
 
-        // Sort and deduplicate overlapping matches
-        matches.sort_by_key(|m| m.start);
-        matches = PiiDetector::dedup_overlapping(matches);
+        if let Some(handle) = app_handle {
+            let _ = handle.emit(
+                "processing-progress",
+                ProgressPayload {
+                    phase: "regex_complete".to_string(),
+                    rows_processed: 1,
+                    total_rows: 1,
+                    pii_found: matches.len(),
+                    percent: 40.0,
+                },
+            );
+        }
+
+        // Phase 2: NER detection (if enabled)
+        if ner_enabled {
+            if let Some(handle) = app_handle {
+                let _ = handle.emit(
+                    "processing-progress",
+                    ProgressPayload {
+                        phase: "ner_scanning".to_string(),
+                        rows_processed: 0,
+                        total_rows: 1,
+                        pii_found: matches.len(),
+                        percent: 50.0,
+                    },
+                );
+            }
+
+            let ner_results = detector.detect_ner(&[text]);
+            if !ner_results.is_empty() {
+                matches.extend(ner_results.into_iter().next().unwrap_or_default());
+            }
+
+            // Sort and deduplicate overlapping matches
+            matches.sort_by_key(|m| m.start);
+            matches = PiiDetector::dedup_overlapping(matches);
+        }
+
+        if is_cancelled() {
+            return Err("Processing cancelled".to_string());
+        }
+
+        // Phase 3: Update stats and scrub
+        update_stats(&matches, &mut stats, &mut pii_counts);
+
+        if !matches.is_empty() {
+            stats.rows_affected = 1;
+            stats.cells_affected = 1;
+        }
+
+        stats.rows_processed = 1;
+        stats.pii_by_type = pii_counts;
+
+        let scrubbed_text = scrubber.scrub_text(text, &matches);
+
+        if let Some(handle) = app_handle {
+            let _ = handle.emit(
+                "processing-progress",
+                ProgressPayload {
+                    phase: "scrubbing".to_string(),
+                    rows_processed: 1,
+                    total_rows: 1,
+                    pii_found: stats.total_pii_found,
+                    percent: 100.0,
+                },
+            );
+        }
+
+        Ok((FileContent::Text(scrubbed_text), stats))
+    } else {
+        // ============================================================
+        // Parallel path (> 500 lines, app_handle is Some)
+        // ============================================================
+        let pool = app_handle.unwrap().state::<ThreadPool>().inner();
+        let num_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let lines: Vec<&str> = text.lines().collect();
+        let total_lines = lines.len();
+        let chunk_size = 128;
+
+        // Emit initial progress
+        if let Some(handle) = app_handle {
+            let _ = handle.emit(
+                "processing-progress",
+                ProgressPayload {
+                    phase: "scanning".to_string(),
+                    rows_processed: 0,
+                    total_rows: total_lines,
+                    pii_found: 0,
+                    percent: 5.0,
+                },
+            );
+        }
+
+        // Build chunk indices
+        let mut chunk_indices = Vec::new();
+        for start in (0..total_lines).step_by(chunk_size) {
+            let end = (start + chunk_size).min(total_lines);
+            chunk_indices.push((start, end));
+        }
+
+        struct ChunkResult {
+            chunk_start: usize,
+            scrubbed_lines: Vec<String>,
+            total_pii_found: usize,
+            pii_counts: HashMap<String, usize>,
+            rows_affected: usize,
+            cells_affected: usize,
+        }
+
+        let queue = Arc::new(DynamicQueue::new(chunk_indices));
+        let (tx, rx) = mpsc::channel::<ChunkResult>();
+
+        pool.scope(|s| {
+            for _ in 0..num_workers {
+                let queue_clone = Arc::clone(&queue);
+                let tx_clone = tx.clone();
+
+                let lines = &lines;
+
+                s.spawn(move || {
+                    while let Some((start, end)) = queue_clone.pop() {
+                        let chunk_lines = &lines[start..end];
+
+                        // Regex per line
+                        let regex_matches: Vec<Vec<PiiMatch>> = chunk_lines
+                            .iter()
+                            .map(|line| detector.detect_regex(line))
+                            .collect();
+
+                        // Batch NER
+                        let ner_matches = if ner_enabled {
+                            detector.detect_ner(chunk_lines)
+                        } else {
+                            vec![Vec::new(); chunk_lines.len()]
+                        };
+
+                        // Merge + scrub
+                        let mut local_pii_found = 0usize;
+                        let mut local_pii_counts: HashMap<String, usize> = HashMap::new();
+                        let mut local_rows_affected = 0usize;
+                        let mut local_cells_affected = 0usize;
+
+                        let scrubbed_lines: Vec<String> = chunk_lines
+                            .iter()
+                            .enumerate()
+                            .map(|(i, line)| {
+                                let mut all = regex_matches[i].clone();
+                                all.extend(ner_matches[i].clone());
+                                all.sort_by_key(|m| m.start);
+                                let all = PiiDetector::dedup_overlapping(all);
+
+                                if !all.is_empty() {
+                                    local_rows_affected += 1;
+                                    local_cells_affected += 1;
+                                    local_pii_found += all.len();
+                                    for m in &all {
+                                        *local_pii_counts
+                                            .entry(m.pii_type.display_name().to_string())
+                                            .or_insert(0) += 1;
+                                    }
+                                }
+
+                                scrubber.scrub_text(line, &all)
+                            })
+                            .collect();
+
+                        let _ = tx_clone.send(ChunkResult {
+                            chunk_start: start,
+                            scrubbed_lines,
+                            total_pii_found: local_pii_found,
+                            pii_counts: local_pii_counts,
+                            rows_affected: local_rows_affected,
+                            cells_affected: local_cells_affected,
+                        });
+                    }
+                });
+            }
+        });
+
+        drop(tx);
+
+        // Collect and reassemble in order
+        let mut chunks: Vec<ChunkResult> = rx.iter().collect();
+        chunks.sort_by_key(|c| c.chunk_start);
+
+        let mut pii_counts: HashMap<String, usize> = HashMap::new();
+        let mut scrubbed_lines: Vec<String> = Vec::with_capacity(total_lines);
+
+        for chunk in chunks {
+            scrubbed_lines.extend(chunk.scrubbed_lines);
+            stats.total_pii_found += chunk.total_pii_found;
+            stats.rows_affected += chunk.rows_affected;
+            stats.cells_affected += chunk.cells_affected;
+            for (k, v) in chunk.pii_counts {
+                *pii_counts.entry(k).or_insert(0) += v;
+            }
+        }
+
+        stats.rows_processed = total_lines;
+        stats.pii_by_type = pii_counts;
+
+        // Reassemble text, preserving trailing newline
+        let mut scrubbed_text = scrubbed_lines.join("\n");
+        if text.ends_with('\n') {
+            scrubbed_text.push('\n');
+        }
+
+        // Final progress
+        if let Some(handle) = app_handle {
+            let _ = handle.emit(
+                "processing-progress",
+                ProgressPayload {
+                    phase: "scrubbing".to_string(),
+                    rows_processed: total_lines,
+                    total_rows: total_lines,
+                    pii_found: stats.total_pii_found,
+                    percent: 100.0,
+                },
+            );
+        }
+
+        Ok((FileContent::Text(scrubbed_text), stats))
     }
-
-    if is_cancelled() {
-        return Err("Processing cancelled".to_string());
-    }
-
-    // Phase 3: Update stats and scrub
-    update_stats(&matches, &mut stats, &mut pii_counts);
-
-    if !matches.is_empty() {
-        stats.rows_affected = 1;
-        stats.cells_affected = 1;
-    }
-
-    stats.rows_processed = 1;
-    stats.pii_by_type = pii_counts;
-
-    let scrubbed_text = scrubber.scrub_text(text, &matches);
-
-    if let Some(handle) = app_handle {
-        let _ = handle.emit(
-            "processing-progress",
-            ProgressPayload {
-                phase: "scrubbing".to_string(),
-                rows_processed: 1,
-                total_rows: 1,
-                pii_found: stats.total_pii_found,
-                percent: 100.0,
-            },
-        );
-    }
-
-    Ok((FileContent::Text(scrubbed_text), stats))
 }
 
 fn update_stats(
@@ -595,6 +884,7 @@ fn make_error_result(file_name: String, file_type: &str, error: String) -> Proce
     ProcessResult {
         success: false,
         scrubbed_data: None,
+        scrubbed_path: None,
         scrubbed_preview: None,
         file_name,
         file_type: file_type.to_string(),
@@ -694,29 +984,31 @@ pub async fn process_file(app_handle: tauri::AppHandle, request: ProcessRequest)
     );
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        // Decode base64 file data
-        let file_bytes = match STANDARD.decode(&request.file_data) {
-            Ok(bytes) => bytes,
+        let file_size = match std::fs::metadata(&request.file_path) {
+            Ok(m) => m.len(),
             Err(e) => {
                 return make_error_result(
                     request.file_name,
                     "unknown",
-                    format!("Failed to decode file data: {}", e),
+                    format!("Failed to read file metadata: {}", e),
                 );
             }
         };
 
-        // Check file size limit
-        if let Err(e) = limits.check_file_size(file_bytes.len() as u64) {
+        if let Err(e) = limits.check_file_size(file_size) {
             return make_error_result(request.file_name, "unknown", e.to_string());
         }
 
-        // Setup PII detector with limit checks
-        let pii_types = match parse_pii_types(&request.pii_types, &limits) {
+        // 2. Setup PII detector
+        let mut pii_types = match parse_pii_types(&request.pii_types, &limits) {
             Ok(types) if types.is_empty() => PiiType::all(),
             Ok(types) => types,
             Err(e) => return make_error_result(request.file_name, "unknown", e),
         };
+
+        if request.regex_only.unwrap_or(false) {
+            pii_types.retain(|t| !t.uses_ner());
+        }
 
         let detector = PiiDetector::new(pii_types);
         let scrubber = Scrubber::new(ScrubConfig {
@@ -725,21 +1017,29 @@ pub async fn process_file(app_handle: tauri::AppHandle, request: ProcessRequest)
         });
 
         let file_extension = get_file_extension(&request.file_name);
-        let use_streaming = file_bytes.len() > STREAMING_THRESHOLD
+        let use_streaming = file_size > STREAMING_THRESHOLD as u64
             && (file_extension == "csv" || file_extension == "txt");
 
-        // Process using appropriate method
         if use_streaming {
             process_file_streaming(
                 &app_handle,
                 request,
-                file_bytes,
                 detector,
                 scrubber,
                 limits,
                 file_extension,
             )
         } else {
+            let file_bytes = match std::fs::read(&request.file_path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return make_error_result(
+                        request.file_name,
+                        "unknown",
+                        format!("Failed to decode file data: {}", e),
+                    );
+                }
+            };
             process_file_in_memory(&app_handle, request, file_bytes, detector, scrubber, limits)
         }
     })
@@ -758,17 +1058,17 @@ pub async fn process_file(app_handle: tauri::AppHandle, request: ProcessRequest)
 fn process_file_streaming(
     app_handle: &tauri::AppHandle,
     request: ProcessRequest,
-    file_bytes: Vec<u8>,
     detector: PiiDetector,
     scrubber: Scrubber,
     limits: VersionLimits,
     file_extension: String,
 ) -> ProcessResult {
+    let pool = app_handle.state::<ThreadPool>().inner();
     let processor = StreamingProcessor::new(detector, scrubber, limits.clone());
 
     let (progress_tx, progress_rx) = mpsc::channel::<ProcessingProgress>();
     let progress_handle = app_handle.clone();
-    std::thread::spawn(move || {
+    pool.execute(move || {
         while let Ok(progress) = progress_rx.recv() {
             let _ = progress_handle.emit(
                 "processing-progress",
@@ -783,8 +1083,33 @@ fn process_file_streaming(
         }
     });
 
-    match processor.process_bytes(&file_bytes, &file_extension, Some(progress_tx)) {
-        Ok((output_bytes, stats)) => {
+    // Create an output temp file that will live on disk
+    let output_temp = match TempFile::new(&file_extension) {
+        Ok(f) => f,
+        Err(e) => {
+            return make_error_result(
+                request.file_name,
+                &file_extension,
+                format!("Failed to create temp file: {}", e),
+            );
+        }
+    };
+
+    // Process directly from the input path to the output path
+    // The file is NEVER fully loaded into RAM!
+    let input_path = std::path::Path::new(&request.file_path);
+    let output_path = output_temp.path();
+
+    let stats = match file_extension.as_str() {
+        "csv" => processor.process_csv_streaming(input_path, output_path, Some(progress_tx), pool),
+        "txt" | "json" => {
+            processor.process_text_streaming(input_path, output_path, Some(progress_tx), pool)
+        }
+        _ => processor.process_text_streaming(input_path, output_path, Some(progress_tx), pool),
+    };
+
+    match stats {
+        Ok(stats) => {
             if is_cancelled() {
                 return make_error_result(
                     request.file_name,
@@ -793,32 +1118,40 @@ fn process_file_streaming(
                 );
             }
 
-            // Generate preview from first 2000 bytes
-            let preview_bytes = if output_bytes.len() > 2000 {
-                &output_bytes[..2000]
-            } else {
-                &output_bytes
+            // Generate a preview from just the first 2000 bytes of the output file
+            let preview = {
+                let file = std::fs::File::open(output_path).ok();
+                file.map(|f| {
+                    let mut reader = BufReader::new(f);
+                    let mut preview_buf = vec![0u8; 2000];
+                    let bytes_read =
+                        std::io::Read::read(&mut reader, &mut preview_buf).unwrap_or(0);
+                    preview_buf.truncate(bytes_read);
+                    let text = String::from_utf8_lossy(&preview_buf).to_string();
+                    let output_size = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+                    if output_size > 2000 {
+                        format!("{}...\n\n[Truncated - {} total bytes]", text, output_size)
+                    } else {
+                        text
+                    }
+                })
             };
-            let preview = String::from_utf8_lossy(preview_bytes).to_string();
-            let preview = if output_bytes.len() > 2000 {
-                format!(
-                    "{}...\n\n[Truncated - {} total bytes]",
-                    preview,
-                    output_bytes.len()
-                )
-            } else {
-                preview
-            };
+
+            // Keep the output file on disk and send its path to the frontend
+            // We leak the TempFile so it doesn't get cleaned up on drop.
+            let output_path_string = output_path.to_string_lossy().to_string();
+            std::mem::forget(output_temp);
 
             ProcessResult {
                 success: true,
-                scrubbed_data: Some(STANDARD.encode(&output_bytes)),
-                scrubbed_preview: Some(preview),
+                scrubbed_data: None,
+                scrubbed_path: Some(output_path_string),
+                scrubbed_preview: preview,
                 file_name: generate_output_filename(&request.file_name),
                 file_type: file_extension,
                 stats: ScrubStats {
                     total_pii_found: stats.total_pii_found,
-                    pii_by_type: HashMap::new(), // Streaming doesn't track by type currently
+                    pii_by_type: HashMap::new(),
                     rows_affected: stats.rows_affected,
                     rows_processed: stats.rows_processed,
                     cells_affected: stats.cells_affected,
@@ -907,6 +1240,7 @@ fn process_file_in_memory(
     ProcessResult {
         success: true,
         scrubbed_data: Some(STANDARD.encode(output_data.as_bytes())),
+        scrubbed_path: None,
         scrubbed_preview: Some(preview),
         file_name: generate_output_filename(&request.file_name),
         file_type: parsed.file_type.extension().to_string(),
@@ -1015,4 +1349,24 @@ pub fn get_pii_types() -> Vec<PiiTypeInfo> {
         available_in_lite: available_pii_types.contains(&id.to_string()) || !limits.is_trial,
     })
     .collect()
+}
+
+#[tauri::command]
+pub fn save_scrubbed_file(source_path: String, destination_path: String) -> Result<(), String> {
+    std::fs::copy(&source_path, &destination_path)
+        .map_err(|e| format!("Failed to save file: {}", e))?;
+
+    // Clean up the temp file after successful copy
+    let _ = std::fs::remove_file(&source_path);
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_file_info(file_path: String) -> Result<FileInfo, String> {
+    let metadata =
+        std::fs::metadata(&file_path).map_err(|e| format!("Failed to read file info: {}", e))?;
+    Ok(FileInfo {
+        size: metadata.len(),
+    })
 }

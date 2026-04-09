@@ -1,80 +1,118 @@
 //! Named Entity Recognition module using Candle with DistilBERT-NER
 //!
-//! This module provides NER capabilities for detecting person names, locations,
-//! and organizations in text - entities that are difficult to detect with regex.
+//! This module provides NER capabilities for detecting PII entities in text,
+//! including names, addresses, phone numbers, SSNs, credit cards, and more.
 //!
-//! Model: elastic/distilbert-base-cased-finetuned-conll03-english (~261 MB)
+//! Model: ab-ai/pii_model_based_on_distilbert (~266 MB)
 
 use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::distilbert::{Config as DistilBertConfig, DistilBertModel};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use tokenizers::Tokenizer;
 
 // ============================================================================
-// NER Labels (CoNLL-2003 format)
+// PII Entity Types (mapped from model's BIO labels)
 // ============================================================================
 
-/// NER entity labels from the model
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NerLabel {
-    Outside,    // O - not an entity
-    BeginPer,   // B-PER - beginning of person name
-    InsidePer,  // I-PER - inside person name
-    BeginOrg,   // B-ORG - beginning of organization
-    InsideOrg,  // I-ORG - inside organization
-    BeginLoc,   // B-LOC - beginning of location
-    InsideLoc,  // I-LOC - inside location
-    BeginMisc,  // B-MISC - beginning of miscellaneous
-    InsideMisc, // I-MISC - inside miscellaneous
-}
-
-impl NerLabel {
-    /// Map label ID to NerLabel (based on model's id2label)
-    /// Based on elastic/distilbert-base-cased-finetuned-conll03-english id2label:
-    /// 0: O, 1: B-PER, 2: I-PER, 3: B-ORG, 4: I-ORG, 5: B-LOC, 6: I-LOC, 7: B-MISC, 8: I-MISC
-    fn from_id(id: usize) -> Self {
-        match id {
-            0 => NerLabel::Outside,
-            1 => NerLabel::BeginPer,
-            2 => NerLabel::InsidePer,
-            3 => NerLabel::BeginOrg,
-            4 => NerLabel::InsideOrg,
-            5 => NerLabel::BeginLoc,
-            6 => NerLabel::InsideLoc,
-            7 => NerLabel::BeginMisc,
-            8 => NerLabel::InsideMisc,
-            _ => NerLabel::Outside,
-        }
-    }
-
-    /// Returns the high-level entity type
-    pub fn entity_type(&self) -> Option<NerEntityType> {
-        match self {
-            NerLabel::BeginPer | NerLabel::InsidePer => Some(NerEntityType::Person),
-            NerLabel::BeginOrg | NerLabel::InsideOrg => Some(NerEntityType::Organization),
-            NerLabel::BeginLoc | NerLabel::InsideLoc => Some(NerEntityType::Location),
-            NerLabel::BeginMisc | NerLabel::InsideMisc => Some(NerEntityType::Misc),
-            NerLabel::Outside => None,
-        }
-    }
-
-    /// Check if this is a "begin" label
-    pub fn is_begin(&self) -> bool {
-        matches!(
-            self,
-            NerLabel::BeginPer | NerLabel::BeginOrg | NerLabel::BeginLoc | NerLabel::BeginMisc
-        )
-    }
-}
-
+// High-level PII entity type that the model can detect
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NerEntityType {
-    Person,
-    Organization,
-    Location,
-    Misc,
+    // Names
+    FirstName,
+    LastName,
+    MiddleName,
+    Prefix,
+
+    // Contact
+    Email,
+    PhoneNumber,
+    Username,
+    Url,
+
+    // Address
+    Street,
+    SecondaryAddress,
+    City,
+    State,
+    County,
+    ZipCode,
+    BuildingNumber,
+
+    // Financial
+    CreditCardNumber,
+    CreditCardIssuer,
+    CreditCardCvv,
+    AccountNumber,
+    AccountName,
+    Iban,
+    Amount,
+
+    // Identity
+    Ssn,
+    Dob,
+    Date,
+    Pin,
+    Password,
+    PhoneImei,
+
+    // Demographic
+    Gender,
+    Sex,
+    Age,
+
+    // Organization
+    CompanyName,
+}
+
+impl NerEntityType {
+    /// Map a BIO label name (without B-/I- prefix) to a NerEntityType
+    fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "FIRSTNAME" => Some(Self::FirstName),
+            "LASTNAME" => Some(Self::LastName),
+            "MIDDLENAME" => Some(Self::MiddleName),
+            "PREFIX" => Some(Self::Prefix),
+            "EMAIL" => Some(Self::Email),
+            "PHONENUMBER" => Some(Self::PhoneNumber),
+            "USERNAME" => Some(Self::Username),
+            "URL" => Some(Self::Url),
+            "STREET" => Some(Self::Street),
+            "SECONDARYADDRESS" => Some(Self::SecondaryAddress),
+            "CITY" => Some(Self::City),
+            "STATE" => Some(Self::State),
+            "COUNTY" => Some(Self::County),
+            "ZIPCODE" => Some(Self::ZipCode),
+            "BUILDINGNUMBER" => Some(Self::BuildingNumber),
+            "CREDITCARDNUMBER" => Some(Self::CreditCardNumber),
+            "CREDITCARDISSUER" => Some(Self::CreditCardIssuer),
+            "CREDITCARDCVV" => Some(Self::CreditCardCvv),
+            "ACCOUNTNUMBER" => Some(Self::AccountNumber),
+            "ACCOUNTNAME" => Some(Self::AccountName),
+            "IBAN" => Some(Self::Iban),
+            "AMOUNT" => Some(Self::Amount),
+            "SSN" => Some(Self::Ssn),
+            "DOB" => Some(Self::Dob),
+            "DATE" => Some(Self::Date),
+            "PIN" => Some(Self::Pin),
+            "PASSWORD" => Some(Self::Password),
+            "PHONEIMEI" => Some(Self::PhoneImei),
+            "GENDER" => Some(Self::Gender),
+            "SEX" => Some(Self::Sex),
+            "AGE" => Some(Self::Age),
+            "COMPANYNAME" => Some(Self::CompanyName),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed label info for a single model output ID
+#[derive(Debug, Clone)]
+struct LabelInfo {
+    entity_type: Option<NerEntityType>,
+    is_begin: bool,
 }
 
 /// A detected named entity
@@ -98,6 +136,8 @@ pub struct NerModel {
     tokenizer: Tokenizer,
     device: Device,
     num_labels: usize,
+    /// Maps model output
+    label_map: Vec<LabelInfo>,
 }
 
 impl NerModel {
@@ -142,11 +182,59 @@ impl NerModel {
         let config_value: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config file: {}", e))?;
 
-        let num_labels = config_value
+        // Build label map from config's id2label
+        let id2label = config_value
             .get("id2label")
             .and_then(|v| v.as_object())
-            .map(|obj| obj.len())
-            .unwrap_or(9);
+            .ok_or("config.json missing id2label")?;
+
+        let num_labels = id2label.len();
+
+        let mut label_map: Vec<LabelInfo> = vec![
+            LabelInfo {
+                entity_type: None,
+                is_begin: false,
+            };
+            num_labels
+        ];
+
+        for (id_str, label_val) in id2label {
+            let id: usize = id_str
+                .parse()
+                .map_err(|_| format!("Invalid label ID: {}", id_str))?;
+            let label = label_val
+                .as_str()
+                .ok_or(format!("Label {} is not a string", id_str))?;
+
+            if id < num_labels {
+                if label == "O" {
+                    label_map[id] = LabelInfo {
+                        entity_type: None,
+                        is_begin: false,
+                    };
+                } else if let Some(stripped) = label.strip_prefix("B-") {
+                    label_map[id] = LabelInfo {
+                        entity_type: NerEntityType::from_label(stripped),
+                        is_begin: true,
+                    };
+                } else if let Some(stripped) = label.strip_prefix("I-") {
+                    label_map[id] = LabelInfo {
+                        entity_type: NerEntityType::from_label(stripped),
+                        is_begin: false,
+                    };
+                }
+            }
+        }
+
+        println!(
+            "Loaded {} labels: {:?}",
+            num_labels,
+            id2label
+                .values()
+                .filter_map(|v| v.as_str())
+                .filter(|s| *s != "O")
+                .collect::<Vec<_>>()
+        );
 
         let model_config: DistilBertConfig = serde_json::from_value(config_value)
             .map_err(|e| format!("Failed to parse DistilBertConfig: {}", e))?;
@@ -198,6 +286,7 @@ impl NerModel {
             tokenizer,
             device,
             num_labels,
+            label_map,
         })
     }
 
@@ -298,7 +387,6 @@ impl NerModel {
         }
 
         // Force cleanup of intermediate tensors to prevent memory buildup
-        // across hundreds of batched forward passes
         let _ = self.device.synchronize();
 
         Ok(results)
@@ -342,11 +430,19 @@ impl NerModel {
         let mut current: Option<(NerEntityType, usize, usize, f32)> = None;
 
         for (i, &pred_id) in predictions.iter().enumerate() {
-            let label = NerLabel::from_id(pred_id as usize);
+            let label = self
+                .label_map
+                .get(pred_id as usize)
+                .cloned()
+                .unwrap_or(LabelInfo {
+                    entity_type: None,
+                    is_begin: false,
+                });
+
             let (start, end) = offsets[i];
 
             // Skip special tokens
-            if start == 0 && end == 0 && i > 0 {
+            if start == end {
                 continue;
             }
 
@@ -356,9 +452,9 @@ impl NerModel {
                 .and_then(|t| t.to_scalar())
                 .unwrap_or(0.0);
 
-            match label.entity_type() {
+            match label.entity_type {
                 Some(entity_type) => {
-                    if label.is_begin() || current.as_ref().map(|e| e.0) != Some(entity_type) {
+                    if label.is_begin || current.as_ref().map(|e| e.0) != Some(entity_type) {
                         // Save previous entity
                         if let Some((etype, estart, eend, conf)) = current.take() {
                             if eend <= text.len() {

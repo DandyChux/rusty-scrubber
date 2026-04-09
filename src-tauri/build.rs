@@ -4,34 +4,21 @@ use std::path::Path;
 const MODEL_FILES: &[(&str, &str)] = &[
     (
         "model.safetensors",
-        "https://huggingface.co/elastic/distilbert-base-cased-finetuned-conll03-english/resolve/main/model.safetensors",
+        "https://huggingface.co/ab-ai/pii_model_based_on_distilbert/resolve/main/model.safetensors",
     ),
     (
         "config.json",
-        "https://huggingface.co/elastic/distilbert-base-cased-finetuned-conll03-english/resolve/main/config.json",
+        "https://huggingface.co/ab-ai/pii_model_based_on_distilbert/resolve/main/config.json",
     ),
     (
         "vocab.txt",
-        "https://huggingface.co/elastic/distilbert-base-cased-finetuned-conll03-english/resolve/main/vocab.txt",
+        "https://huggingface.co/ab-ai/pii_model_based_on_distilbert/resolve/main/vocab.txt",
     ),
-    // Get tokenizer.json from the base distilbert-base-cased model
     (
         "tokenizer.json",
-        "https://huggingface.co/distilbert-base-cased/resolve/main/tokenizer.json",
+        "https://huggingface.co/ab-ai/pii_model_based_on_distilbert/resolve/main/tokenizer.json",
     ),
 ];
-
-fn main() {
-    tauri_build::build();
-
-    // Download model files if they don't exist
-    let model_dir = Path::new("resources/models/ner");
-
-    if !model_dir.join("model.safetensors").exists() {
-        println!("cargo:warning=Downloading NER model files...");
-        download_model_files(model_dir);
-    }
-}
 
 fn download_model_files(model_dir: &Path) {
     fs::create_dir_all(model_dir).expect("Failed to create model directory");
@@ -72,5 +59,17 @@ fn download_model_files(model_dir: &Path) {
                 );
             }
         }
+    }
+}
+
+fn main() {
+    tauri_build::build();
+
+    // Download model files if they don't exist
+    let model_dir = Path::new("resources/models/ner");
+
+    if !model_dir.join("model.safetensors").exists() {
+        println!("cargo:warning=Downloading NER model files...");
+        download_model_files(model_dir);
     }
 }

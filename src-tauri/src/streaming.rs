@@ -1,13 +1,16 @@
 use crate::license::VersionLimits;
-use crate::ner::{NerEntityType, is_ner_available, predict_entities};
-use crate::pii_detector::{NER_BATCH_SIZE, PiiDetector, PiiMatch, PiiType};
+use crate::ner::is_ner_available;
+use crate::pii_detector::{NER_BATCH_SIZE, PiiDetector, PiiMatch};
 use crate::scrubber::Scrubber;
+use luxpool::ThreadPool;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,7 +36,6 @@ pub enum ProcessError {
     Io(std::io::Error),
     Csv(csv::Error),
     LimitExceeded(String),
-    Parse(String),
 }
 
 impl std::fmt::Display for ProcessError {
@@ -42,7 +44,6 @@ impl std::fmt::Display for ProcessError {
             ProcessError::Io(e) => write!(f, "IO error: {}", e),
             ProcessError::Csv(e) => write!(f, "CSV error: {}", e),
             ProcessError::LimitExceeded(msg) => write!(f, "{}", msg),
-            ProcessError::Parse(msg) => write!(f, "Parse error: {}", msg),
         }
     }
 }
@@ -123,6 +124,7 @@ impl StreamingProcessor {
         input_path: &Path,
         output_path: &Path,
         progress_tx: Option<Sender<ProcessingProgress>>,
+        pool: &ThreadPool,
     ) -> Result<ProcessingStats, ProcessError> {
         let separator = " | ";
         let ner_enabled = self.detector.uses_ner() && is_ner_available();
@@ -160,66 +162,224 @@ impl StreamingProcessor {
             csv_writer.write_record(&scrubbed_headers)?;
         }
 
-        // Read rows in micro-batches
-        let mut row_buffer: Vec<csv::StringRecord> = Vec::with_capacity(NER_BATCH_SIZE);
-        let mut global_row_idx: usize = 0;
+        // Create the communication channels
+        // The reader queue is bounded to 50 chunks (backpressure so we don't blow up RAM)
+        let (tx_work, rx_work) = mpsc::sync_channel::<(usize, Vec<csv::StringRecord>)>(8);
+        let shared_rx_work = Arc::new(Mutex::new(rx_work));
 
-        // Process rows in streaming fashion
-        for result in csv_reader.records() {
-            // Check row limit
-            if let Some(max_rows) = self.limits.max_rows_per_file {
-                if global_row_idx >= max_rows {
-                    return Err(ProcessError::LimitExceeded(format!(
-                        "Row limit ({}) exceeded. Upgrade to Pro for unlimited rows.",
-                        max_rows
-                    )));
+        // Workers can get at most 4 chunks ahead of the writer
+        // If the writer is stuck waiting for an out-of-order chunk,
+        // workers will automatically pause once this buffer fills up
+        let (tx_result, rx_result) =
+            mpsc::sync_channel::<(usize, Vec<Vec<String>>, ProcessingStats)>(4);
+
+        let num_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+
+        // Scope blocks until both the workers and writer finish draining
+        pool.scope(|s| {
+            let writer_progress_tx = progress_tx.clone();
+            // ==========================================
+            // THREAD: THE WRITER
+            // ==========================================
+            let writer_handle = s.spawn(move || {
+                let mut expected_chunk_idx = 0;
+                let mut out_of_order_buffer = BTreeMap::new();
+                let mut writer_stats = ProcessingStats::default();
+
+                for (chunk_idx, scrubbed_rows, local_stats) in rx_result {
+                    out_of_order_buffer.insert(chunk_idx, (scrubbed_rows, local_stats));
+
+                    while let Some((rows, chunk_stats)) =
+                        out_of_order_buffer.remove(&expected_chunk_idx)
+                    {
+                        for row in rows {
+                            csv_writer.write_record(&row).unwrap();
+                        }
+
+                        writer_stats.rows_processed += chunk_stats.rows_processed;
+                        writer_stats.rows_affected += chunk_stats.rows_affected;
+                        writer_stats.cells_affected += chunk_stats.cells_affected;
+                        writer_stats.total_pii_found += chunk_stats.total_pii_found;
+
+                        if let Some(ref tx) = writer_progress_tx {
+                            let est = (writer_stats.rows_processed as f32
+                                / (writer_stats.rows_processed + 1000) as f32)
+                                .min(0.99);
+                            let _ = tx.send(ProcessingProgress {
+                                bytes_processed: (file_size as f32 * est) as u64,
+                                total_bytes: file_size,
+                                rows_processed: writer_stats.rows_processed,
+                                pii_found: writer_stats.total_pii_found,
+                                current_phase: "Processing rows...".to_string(),
+                                percent_complete: est * 100.0,
+                            });
+                        }
+                        expected_chunk_idx += 1;
+                    }
+                }
+                csv_writer.flush().unwrap();
+                writer_stats
+            });
+
+            // ==========================================
+            // THREADS: THE WORKERS
+            // ==========================================
+            for _ in 0..num_workers {
+                let worker_rx = Arc::clone(&shared_rx_work);
+                let worker_tx = tx_result.clone();
+                // Both inherently borrowed across the pool bounds!
+                let detector = &self.detector;
+                let scrubber = &self.scrubber;
+
+                s.spawn(move || {
+                    loop {
+                        let work = {
+                            let lock = worker_rx.lock().unwrap();
+                            lock.recv()
+                        };
+
+                        match work {
+                            Ok((chunk_idx, rows)) => {
+                                let mut local_stats = ProcessingStats::default();
+                                let mut all_regex = Vec::with_capacity(rows.len());
+                                let mut joined_strings = Vec::with_capacity(rows.len());
+                                let mut all_offsets = Vec::with_capacity(rows.len());
+
+                                for record in &rows {
+                                    let cell_regex: Vec<Vec<crate::pii_detector::PiiMatch>> =
+                                        record
+                                            .iter()
+                                            .map(|cell| detector.detect_regex(cell))
+                                            .collect();
+                                    all_regex.push(cell_regex);
+
+                                    if ner_enabled {
+                                        let mut joined = String::new();
+                                        let mut offsets = Vec::new();
+                                        for (idx, cell) in record.iter().enumerate() {
+                                            if idx > 0 {
+                                                joined.push_str(separator);
+                                            }
+                                            let start = joined.len();
+                                            joined.push_str(cell);
+                                            offsets.push((start, joined.len()));
+                                        }
+                                        joined_strings.push(joined);
+                                        all_offsets.push(offsets);
+                                    }
+                                }
+
+                                let ner_results = if ner_enabled {
+                                    let refs: Vec<&str> =
+                                        joined_strings.iter().map(|s| s.as_str()).collect();
+                                    detector.detect_ner(&refs)
+                                } else {
+                                    vec![Vec::new(); rows.len()]
+                                };
+
+                                let mut scrubbed_rows = Vec::with_capacity(rows.len());
+                                for (i, record) in rows.iter().enumerate() {
+                                    let mut row_had_pii = false;
+                                    let scrubbed_row: Vec<String> = record
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(cell_idx, cell)| {
+                                            let mut matches = all_regex[i][cell_idx].clone();
+
+                                            if ner_enabled && cell_idx < all_offsets[i].len() {
+                                                let (cell_start, cell_end) =
+                                                    all_offsets[i][cell_idx];
+                                                for nm in &ner_results[i] {
+                                                    if nm.start >= cell_start && nm.end <= cell_end
+                                                    {
+                                                        matches.push(
+                                                            crate::pii_detector::PiiMatch {
+                                                                pii_type: nm.pii_type.clone(),
+                                                                value: nm.value.clone(),
+                                                                start: nm.start - cell_start,
+                                                                end: nm.end - cell_start,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            }
+
+                                            matches.sort_by_key(|m| m.start);
+                                            let matches =
+                                                crate::pii_detector::PiiDetector::dedup_overlapping(
+                                                    matches,
+                                                );
+
+                                            if !matches.is_empty() {
+                                                row_had_pii = true;
+                                                local_stats.total_pii_found += matches.len();
+                                                local_stats.cells_affected += 1;
+                                            }
+
+                                            scrubber.scrub_text(cell, &matches)
+                                        })
+                                        .collect();
+
+                                    if row_had_pii {
+                                        local_stats.rows_affected += 1;
+                                    }
+                                    local_stats.rows_processed += 1;
+                                    scrubbed_rows.push(scrubbed_row);
+                                }
+                                let _ = worker_tx.send((chunk_idx, scrubbed_rows, local_stats));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+
+            // Drop main thread's tx_result so writer knows workers are finished
+            drop(tx_result);
+
+            // ==========================================
+            // MAIN THREAD: THE READER
+            // ==========================================
+            let mut chunk_idx = 0;
+            let mut row_buffer = Vec::with_capacity(128);
+            let mut global_row_idx = 0;
+
+            for result in csv_reader.records() {
+                if let Some(max_rows) = self.limits.max_rows_per_file {
+                    if global_row_idx >= max_rows {
+                        break;
+                    }
+                }
+
+                row_buffer.push(result.unwrap());
+                global_row_idx += 1;
+
+                if row_buffer.len() >= 128 {
+                    tx_work
+                        .send((chunk_idx, std::mem::take(&mut row_buffer)))
+                        .unwrap();
+                    chunk_idx += 1;
+                    row_buffer.reserve(128);
                 }
             }
 
-            row_buffer.push(result?);
-            global_row_idx += 1;
-
-            if row_buffer.len() >= NER_BATCH_SIZE {
-                self.scrub_csv(
-                    &row_buffer,
-                    &mut csv_writer,
-                    &mut stats,
-                    ner_enabled,
-                    separator,
-                )?;
-
-                if let Some(ref tx) = progress_tx {
-                    let est = (stats.rows_processed as f32 / (stats.rows_processed + 1000) as f32)
-                        .min(0.99);
-
-                    let _ = tx.send(ProcessingProgress {
-                        bytes_processed: (file_size as f32 * est) as u64,
-                        total_bytes: file_size,
-                        rows_processed: stats.rows_processed,
-                        pii_found: stats.total_pii_found,
-                        current_phase: "Processing rows...".to_string(),
-                        percent_complete: est * 100.0,
-                    });
-                }
-
-                row_buffer.clear();
+            if !row_buffer.is_empty() {
+                tx_work.send((chunk_idx, row_buffer)).unwrap();
             }
-        }
 
-        // Flush remaining rows
-        if !row_buffer.is_empty() {
-            self.scrub_csv(
-                &row_buffer,
-                &mut csv_writer,
-                &mut stats,
-                ner_enabled,
-                separator,
-            )?;
-        }
+            // Tell workers to stop blocking locks and finish
+            drop(tx_work);
 
-        csv_writer.flush()?;
+            // We safely join the writer out of the loop
+            let final_writer_stats = writer_handle.join();
+            stats.rows_processed += final_writer_stats.rows_processed;
+            stats.rows_affected += final_writer_stats.rows_affected;
+            stats.cells_affected += final_writer_stats.cells_affected;
+            stats.total_pii_found += final_writer_stats.total_pii_found;
+        });
 
-        // Send final progress
         if let Some(ref tx) = progress_tx {
             let _ = tx.send(ProcessingProgress {
                 bytes_processed: file_size,
@@ -234,133 +394,13 @@ impl StreamingProcessor {
         Ok(stats)
     }
 
-    /// Process a micro-batch of CSV rows: regex per cell, one batched NER
-    /// call per batch (joining cells per row), merge + scrub + write.
-    fn scrub_csv<W: Write>(
-        &self,
-        rows: &[csv::StringRecord],
-        writer: &mut csv::Writer<W>,
-        stats: &mut ProcessingStats,
-        ner_enabled: bool,
-        separator: &str,
-    ) -> Result<(), ProcessError> {
-        // Step 1: regex per cell + build joined strings for NER
-        let mut all_regex: Vec<Vec<Vec<PiiMatch>>> = Vec::with_capacity(rows.len());
-        let mut joined_strings: Vec<String> = Vec::with_capacity(rows.len());
-        let mut all_offsets: Vec<Vec<(usize, usize)>> = Vec::with_capacity(rows.len());
-
-        for record in rows {
-            let cell_regex: Vec<Vec<PiiMatch>> = record
-                .iter()
-                .map(|cell| self.detector.detect_regex(cell))
-                .collect();
-            all_regex.push(cell_regex);
-
-            if ner_enabled {
-                let mut joined = String::new();
-                let mut offsets = Vec::new();
-                for (idx, cell) in record.iter().enumerate() {
-                    if idx > 0 {
-                        joined.push_str(separator);
-                    }
-                    let start = joined.len();
-                    joined.push_str(cell);
-                    offsets.push((start, joined.len()));
-                }
-                joined_strings.push(joined);
-                all_offsets.push(offsets);
-            }
-        }
-
-        // Step 2: batched NER (direct, no cache — rows are unique in streaming)
-        let ner_results: Vec<Vec<PiiMatch>> = if ner_enabled {
-            let refs: Vec<&str> = joined_strings.iter().map(|s| s.as_str()).collect();
-            match predict_entities(&refs) {
-                Ok(batch_entities) => batch_entities
-                    .into_iter()
-                    .map(|entities| {
-                        entities
-                            .into_iter()
-                            .filter_map(|entity| {
-                                let pii_type = match entity.entity_type {
-                                    NerEntityType::Person => Some(PiiType::Name),
-                                    NerEntityType::Location => Some(PiiType::Address),
-                                    NerEntityType::Organization => Some(PiiType::Organization),
-                                    _ => None,
-                                };
-                                pii_type.and_then(|pt| {
-                                    (entity.confidence >= 0.70).then_some(PiiMatch {
-                                        pii_type: pt,
-                                        value: entity.text,
-                                        start: entity.start,
-                                        end: entity.end,
-                                    })
-                                })
-                            })
-                            .collect()
-                    })
-                    .collect(),
-                Err(_) => vec![Vec::new(); rows.len()],
-            }
-        } else {
-            vec![Vec::new(); rows.len()]
-        };
-
-        // Step 3: merge + scrub + write
-        for (i, record) in rows.iter().enumerate() {
-            let mut row_had_pii = false;
-
-            let scrubbed_row: Vec<String> = record
-                .iter()
-                .enumerate()
-                .map(|(cell_idx, cell)| {
-                    let mut matches = all_regex[i][cell_idx].clone();
-
-                    // Map NER matches from joined string back to this cell
-                    if ner_enabled && cell_idx < all_offsets[i].len() {
-                        let (cell_start, cell_end) = all_offsets[i][cell_idx];
-                        for nm in &ner_results[i] {
-                            if nm.start >= cell_start && nm.end <= cell_end {
-                                matches.push(PiiMatch {
-                                    pii_type: nm.pii_type.clone(),
-                                    value: nm.value.clone(),
-                                    start: nm.start - cell_start,
-                                    end: nm.end - cell_start,
-                                });
-                            }
-                        }
-                    }
-
-                    matches.sort_by_key(|m| m.start);
-                    let matches = PiiDetector::dedup_overlapping(matches);
-
-                    if !matches.is_empty() {
-                        row_had_pii = true;
-                        stats.total_pii_found += matches.len();
-                        stats.cells_affected += 1;
-                    }
-
-                    self.scrubber.scrub_text(cell, &matches)
-                })
-                .collect();
-
-            if row_had_pii {
-                stats.rows_affected += 1;
-            }
-
-            writer.write_record(&scrubbed_row)?;
-            stats.rows_processed += 1;
-        }
-
-        Ok(())
-    }
-
-    /// Process a text file line by line
+    /// Process a text file line by line using a parallel reader→workers→writer pipeline
     pub fn process_text_streaming(
         &self,
         input_path: &Path,
         output_path: &Path,
         progress_tx: Option<Sender<ProcessingProgress>>,
+        pool: &ThreadPool,
     ) -> Result<ProcessingStats, ProcessError> {
         let ner_enabled = self.detector.uses_ner() && is_ner_available();
 
@@ -376,127 +416,172 @@ impl StreamingProcessor {
         let mut writer = BufWriter::with_capacity(self.chunk_size, output_file);
 
         let mut stats = ProcessingStats::default();
-        let mut bytes_processed: u64 = 0;
-        let mut line_buffer: Vec<String> = Vec::with_capacity(NER_BATCH_SIZE);
-        let mut line_bytes: u64 = 0;
 
-        for line_result in reader.lines() {
-            let line = line_result?;
-            line_bytes += line.len() as u64 + 1;
-            line_buffer.push(line);
+        // Bounded work channel: reader → workers
+        let (tx_work, rx_work) = mpsc::sync_channel::<(usize, Vec<String>)>(8);
+        let shared_rx_work = Arc::new(Mutex::new(rx_work));
 
-            if line_buffer.len() >= NER_BATCH_SIZE {
-                bytes_processed += line_bytes;
-                self.scrub_text_batch(&line_buffer, &mut writer, &mut stats, ner_enabled)?;
+        // Bounded result channel: workers → writer
+        let (tx_result, rx_result) = mpsc::sync_channel::<(usize, Vec<String>, ProcessingStats)>(4);
 
-                if let Some(ref tx) = progress_tx {
-                    let _ = tx.send(ProcessingProgress {
-                        bytes_processed,
-                        total_bytes: file_size,
-                        rows_processed: stats.rows_processed,
-                        pii_found: stats.total_pii_found,
-                        current_phase: "Processing lines...".to_string(),
-                        percent_complete: (bytes_processed as f32 / file_size as f32) * 100.0,
-                    });
+        let num_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+
+        pool.scope(|s| {
+            let writer_progress_tx = progress_tx.clone();
+
+            // ==========================================
+            // THREAD: THE WRITER
+            // ==========================================
+            let writer_handle = s.spawn(move || {
+                let mut expected_chunk_idx = 0;
+                let mut out_of_order_buffer = BTreeMap::new();
+                let mut writer_stats = ProcessingStats::default();
+
+                for (chunk_idx, scrubbed_lines, local_stats) in rx_result {
+                    out_of_order_buffer.insert(chunk_idx, (scrubbed_lines, local_stats));
+
+                    while let Some((lines, chunk_stats)) =
+                        out_of_order_buffer.remove(&expected_chunk_idx)
+                    {
+                        for line in lines {
+                            writeln!(writer, "{}", line).unwrap();
+                        }
+
+                        writer_stats.rows_processed += chunk_stats.rows_processed;
+                        writer_stats.rows_affected += chunk_stats.rows_affected;
+                        writer_stats.cells_affected += chunk_stats.cells_affected;
+                        writer_stats.total_pii_found += chunk_stats.total_pii_found;
+
+                        if let Some(ref tx) = writer_progress_tx {
+                            let est = (writer_stats.rows_processed as f32
+                                / (writer_stats.rows_processed + 1000) as f32)
+                                .min(0.99);
+                            let _ = tx.send(ProcessingProgress {
+                                bytes_processed: (file_size as f32 * est) as u64,
+                                total_bytes: file_size,
+                                rows_processed: writer_stats.rows_processed,
+                                pii_found: writer_stats.total_pii_found,
+                                current_phase: "Processing lines...".to_string(),
+                                percent_complete: est * 100.0,
+                            });
+                        }
+                        expected_chunk_idx += 1;
+                    }
                 }
+                writer.flush().unwrap();
+                writer_stats
+            });
 
-                line_buffer.clear();
-                line_bytes = 0;
+            // ==========================================
+            // THREADS: THE WORKERS
+            // ==========================================
+            for _ in 0..num_workers {
+                let worker_rx = Arc::clone(&shared_rx_work);
+                let worker_tx = tx_result.clone();
+                let detector = &self.detector;
+                let scrubber = &self.scrubber;
+
+                s.spawn(move || {
+                    loop {
+                        let work = {
+                            let lock = worker_rx.lock().unwrap();
+                            lock.recv()
+                        };
+
+                        match work {
+                            Ok((chunk_idx, lines)) => {
+                                let mut local_stats = ProcessingStats::default();
+
+                                // Regex per line
+                                let regex_matches: Vec<Vec<PiiMatch>> = lines
+                                    .iter()
+                                    .map(|line| detector.detect_regex(line))
+                                    .collect();
+
+                                // Batch NER
+                                let ner_matches = if ner_enabled {
+                                    let refs: Vec<&str> =
+                                        lines.iter().map(|s| s.as_str()).collect();
+                                    detector.detect_ner(&refs)
+                                } else {
+                                    vec![Vec::new(); lines.len()]
+                                };
+
+                                // Merge + scrub
+                                let mut scrubbed_lines = Vec::with_capacity(lines.len());
+                                for (i, line) in lines.iter().enumerate() {
+                                    let mut all = regex_matches[i].clone();
+                                    all.extend(ner_matches[i].clone());
+                                    all.sort_by_key(|m| m.start);
+                                    let all = PiiDetector::dedup_overlapping(all);
+
+                                    if !all.is_empty() {
+                                        local_stats.total_pii_found += all.len();
+                                        local_stats.rows_affected += 1;
+                                    }
+
+                                    let scrubbed = scrubber.scrub_text(line, &all);
+                                    scrubbed_lines.push(scrubbed);
+                                    local_stats.rows_processed += 1;
+                                }
+
+                                let _ = worker_tx.send((chunk_idx, scrubbed_lines, local_stats));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
             }
-        }
 
-        // Flush remaining lines
-        if !line_buffer.is_empty() {
-            bytes_processed += line_bytes;
-            self.scrub_text_batch(&line_buffer, &mut writer, &mut stats, ner_enabled)?;
-        }
+            // Drop main thread's tx_result so writer knows workers are finished
+            drop(tx_result);
 
-        writer.flush()?;
+            // ==========================================
+            // MAIN THREAD: THE READER
+            // ==========================================
+            let mut chunk_idx = 0;
+            let mut line_buffer: Vec<String> = Vec::with_capacity(NER_BATCH_SIZE);
+
+            for line_result in reader.lines() {
+                line_buffer.push(line_result.unwrap());
+
+                if line_buffer.len() >= NER_BATCH_SIZE {
+                    tx_work
+                        .send((chunk_idx, std::mem::take(&mut line_buffer)))
+                        .unwrap();
+                    chunk_idx += 1;
+                    line_buffer.reserve(NER_BATCH_SIZE);
+                }
+            }
+
+            if !line_buffer.is_empty() {
+                tx_work.send((chunk_idx, line_buffer)).unwrap();
+            }
+
+            // Tell workers to stop blocking locks and finish
+            drop(tx_work);
+
+            // We safely join the writer out of the loop
+            let final_writer_stats = writer_handle.join();
+            stats.rows_processed += final_writer_stats.rows_processed;
+            stats.rows_affected += final_writer_stats.rows_affected;
+            stats.cells_affected += final_writer_stats.cells_affected;
+            stats.total_pii_found += final_writer_stats.total_pii_found;
+        });
+
+        if let Some(ref tx) = progress_tx {
+            let _ = tx.send(ProcessingProgress {
+                bytes_processed: file_size,
+                total_bytes: file_size,
+                rows_processed: stats.rows_processed,
+                pii_found: stats.total_pii_found,
+                current_phase: "Complete".to_string(),
+                percent_complete: 100.0,
+            });
+        }
 
         Ok(stats)
-    }
-
-    /// Micro-batch scrub for text lines: regex each line, batch NER, merge + write.
-    fn scrub_text_batch(
-        &self,
-        lines: &[String],
-        writer: &mut BufWriter<File>,
-        stats: &mut ProcessingStats,
-        ner_enabled: bool,
-    ) -> Result<(), ProcessError> {
-        // Regex per line
-        let regex_matches: Vec<Vec<PiiMatch>> = lines
-            .iter()
-            .map(|line| self.detector.detect_regex(line))
-            .collect();
-
-        // Batch NER
-        let ner_matches = if ner_enabled {
-            let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
-            self.detector.detect_ner(&refs)
-        } else {
-            vec![Vec::new(); lines.len()]
-        };
-
-        // Merge + scrub + write
-        for (i, line) in lines.iter().enumerate() {
-            let mut all = regex_matches[i].clone();
-            all.extend(ner_matches[i].clone());
-            all.sort_by_key(|m| m.start);
-            let all = PiiDetector::dedup_overlapping(all);
-
-            if !all.is_empty() {
-                stats.total_pii_found += all.len();
-                stats.rows_affected += 1;
-            }
-
-            let scrubbed = self.scrubber.scrub_text(line, &all);
-            writeln!(writer, "{}", scrubbed)?;
-            stats.rows_processed += 1;
-        }
-
-        Ok(())
-    }
-
-    /// Process bytes directly (writes to temp, processes, reads back)
-    /// Returns the scrubbed content as bytes
-    pub fn process_bytes(
-        &self,
-        input_bytes: &[u8],
-        file_extension: &str,
-        progress_tx: Option<Sender<ProcessingProgress>>,
-    ) -> Result<(Vec<u8>, ProcessingStats), ProcessError> {
-        // Write input to a temp file
-        let input_temp = TempFile::new(file_extension)?;
-        {
-            let mut writer = BufWriter::new(File::create(input_temp.path())?);
-            writer.write_all(input_bytes)?;
-            writer.flush()?;
-        }
-
-        // Create a separate temp file for output
-        let output_temp = TempFile::new(file_extension)?;
-
-        // Process based on file type
-        let stats = match file_extension.to_lowercase().as_str() {
-            "csv" => {
-                self.process_csv_streaming(input_temp.path(), output_temp.path(), progress_tx)?
-            }
-            "txt" | "json" => {
-                self.process_text_streaming(input_temp.path(), output_temp.path(), progress_tx)?
-            }
-            _ => self.process_text_streaming(input_temp.path(), output_temp.path(), progress_tx)?,
-        };
-
-        // Read processed output
-        let output_file = File::open(output_temp.path())?;
-        let size = output_file.metadata()?.len() as usize;
-
-        let mut reader = BufReader::with_capacity(64 * 1024, output_file);
-        let mut output_bytes = Vec::with_capacity(size);
-        reader.read_to_end(&mut output_bytes)?;
-
-        // TempFiles clean up automatically on drop
-        Ok((output_bytes, stats))
     }
 }

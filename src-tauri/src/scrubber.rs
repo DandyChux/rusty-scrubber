@@ -31,6 +31,7 @@ impl Default for ScrubConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct Scrubber {
     config: ScrubConfig,
 }
@@ -128,7 +129,7 @@ impl Scrubber {
         }
     }
 
-    fn generate_fake(&self, pii_type: &PiiType, original: &str) -> String {
+    fn generate_fake(&self, pii_type: &PiiType, _original: &str) -> String {
         let mut rng = rand::rng();
 
         match pii_type {
