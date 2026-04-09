@@ -111,31 +111,6 @@ pub struct TabularData {
 pub struct FileParser;
 
 impl FileParser {
-    pub fn parse_file(path: &str) -> Result<ParsedFile> {
-        let path_obj = Path::new(path);
-        let extension = path_obj.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let file_type = FileType::from_extension(extension);
-        let original_name = path_obj
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        let content = match file_type {
-            FileType::Csv => Self::parse_csv(path)?,
-            FileType::Xlsx => Self::parse_xlsx(path)?,
-            FileType::Xls => Self::parse_xls(path)?,
-            FileType::Txt | FileType::Json => Self::parse_text(path)?,
-            FileType::Unknown => Self::parse_text(path)?,
-        };
-
-        Ok(ParsedFile {
-            file_type,
-            content,
-            original_name,
-        })
-    }
-
     pub fn parse_from_bytes(data: &[u8], filename: &str) -> Result<ParsedFile> {
         let path_obj = Path::new(filename);
         let extension = path_obj.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -154,30 +129,6 @@ impl FileParser {
             content,
             original_name: filename.to_string(),
         })
-    }
-
-    fn parse_csv(path: &str) -> Result<FileContent> {
-        let mut reader = csv::ReaderBuilder::new()
-            .flexible(true)
-            .has_headers(true)
-            .from_path(path)?;
-
-        let headers: Option<Vec<String>> = reader
-            .headers()
-            .ok()
-            .map(|h| h.iter().map(|s| s.to_string()).collect());
-
-        let mut rows = Vec::new();
-        for result in reader.records() {
-            let record = result?;
-            rows.push(record.iter().map(|s| s.to_string()).collect());
-        }
-
-        Ok(FileContent::Tabular(TabularData {
-            headers,
-            rows,
-            sheet_name: None,
-        }))
     }
 
     fn parse_csv_bytes(data: &[u8]) -> Result<FileContent> {
@@ -204,20 +155,9 @@ impl FileParser {
         }))
     }
 
-    fn parse_xlsx(path: &str) -> Result<FileContent> {
-        let mut workbook: Xlsx<_> = open_workbook(path)?;
-        Self::parse_workbook(&mut workbook)
-    }
-
     fn parse_xlsx_bytes(data: &[u8]) -> Result<FileContent> {
         let cursor = Cursor::new(data);
         let mut workbook: Xlsx<_> = Xlsx::new(cursor)?;
-        Self::parse_workbook(&mut workbook)
-    }
-
-    fn parse_xls(path: &str) -> Result<FileContent> {
-        let mut workbook: Xls<_> =
-            open_workbook(path).map_err(|e| ParseError(format!("Failed to open XLS: {}", e)))?;
         Self::parse_workbook(&mut workbook)
     }
 
@@ -263,11 +203,6 @@ impl FileParser {
             rows,
             sheet_name: Some(sheet_name),
         }))
-    }
-
-    fn parse_text(path: &str) -> Result<FileContent> {
-        let content = std::fs::read_to_string(path)?;
-        Ok(FileContent::Text(content))
     }
 
     fn parse_text_bytes(data: &[u8]) -> Result<FileContent> {
