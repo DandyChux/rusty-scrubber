@@ -17,13 +17,13 @@ export default defineConfig({
 		port: 1420,
 		strictPort: true,
 		watch: {
-			// 3. tell vite to ignore watching `src-tauri`
-			ignored: ["**/src-tauri/**"]
-		}
+			// 3. tell vite to ignore watching `klaro-gui`
+			ignored: ["**/klaro-gui/**"],
+		},
 	},
 	resolve: {
 		alias: {
-			$lib: path.resolve(__dirname, "./src/lib")
-		}
-	}
+			$lib: path.resolve(__dirname, "./src/lib"),
+		},
+	},
 });

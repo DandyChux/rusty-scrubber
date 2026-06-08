@@ -25,7 +25,7 @@ pub struct ScrubConfig {
 impl Default for ScrubConfig {
     fn default() -> Self {
         Self {
-            method: ScrubMethod::Mask,
+            method: ScrubMethod::Remove,
             preserve_format: true,
         }
     }
@@ -80,7 +80,21 @@ impl Scrubber {
     }
 
     fn get_removal_placeholder(&self, pii_type: &PiiType) -> String {
-        format!("[{} REMOVED]", pii_type.display_name().to_uppercase())
+        match pii_type {
+            PiiType::Name => "[NAME]",
+            PiiType::Email => "[EMAIL]",
+            PiiType::Phone => "[PHONE]",
+            PiiType::SSN => "[SSN]",
+            PiiType::CreditCard => "[CC]",
+            PiiType::IPAddress => "[IP]",
+            PiiType::DateOfBirth => "[DOB]",
+            PiiType::Organization => "[ORG]",
+            PiiType::Passport => "[PASSPORT]",
+            PiiType::DriversLicense => "[DRIVERS_LICENSE]",
+            PiiType::BankAccount => "[BANK_ACCOUNT]",
+            _ => "[REMOVED]",
+        }
+        .to_string()
     }
 
     fn hash_value(&self, value: &str) -> String {

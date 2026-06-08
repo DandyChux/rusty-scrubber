@@ -89,7 +89,7 @@ chmod +x download_model.sh
 ./download_model.sh
 ```
 
-This downloads ~261 MB of model weights into `src-tauri/resources/models/ner/`.
+This downloads ~261 MB of model weights into `klaro-gui/resources/models/ner/`.
 
 ### Run in Development
 
@@ -114,7 +114,7 @@ Klaro/
 ├── src/                    # Svelte 5 frontend (TypeScript + Tailwind CSS)
 │   ├── App.svelte          # Main app — stepper UI (Upload → Configure → Results)
 │   └── lib/components/     # File upload, PII options, scrub method, results panel
-├── src-tauri/src/          # Rust backend
+├── klaro-gui/src/          # Rust backend
 │   ├── main.rs             # Tauri setup, NER initialization
 │   ├── commands.rs         # Tauri command handlers (process_file, etc.)
 │   ├── pii_detector.rs     # Regex + NER-based PII detection

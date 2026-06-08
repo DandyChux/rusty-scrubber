@@ -51,7 +51,7 @@
 	let piiTypes = $state<PiiTypeInfo[]>([]);
 	let supportedFormats = $state<SupportedFormat[]>([]);
 	let selectedPiiTypes = $state<string[]>([]);
-	let scrubMethod = $state<string>("mask");
+	let scrubMethod = $state<string>("remove");
 	let regexOnly = $state(false);
 	let uploadedFiles = $state<UploadedFile[]>([]);
 	let results = $state<ProcessResult[]>([]);
@@ -241,12 +241,14 @@
 		}
 	}
 
-	async function cancelProcessing() {
+	async function cancelOperation() {
 		isCancelling = true;
 		try {
-			await invoke("cancel_processing");
+			await invoke("cancel_operation");
 		} catch (e) {
 			console.error("Failed to cancel: ", e);
+		} finally {
+			isCancelling = false;
 		}
 	}
 
@@ -266,14 +268,62 @@
 		}
 	}
 
-	async function downloadFile(result: ProcessResult) {
+	// async function saveFile(result: ProcessResult) {
+	// 	try {
+	// 		// Open save dialog
+	// 		const filePath = await save({
+	// 			defaultPath: result.file_name,
+	// 			filters: [
+	// 				{
+	// 					name: "Scrubbed File",
+	// 					extensions: [result.file_type || "csv"],
+	// 				},
+	// 			],
+	// 		});
+
+	// 		if (!filePath) return;
+
+	// 		if (result.scrubbed_path) {
+	// 			// Large file: tell Rust to copy the temp file to the destination
+	// 			await invoke("save_scrubbed_file", {
+	// 				sourcePath: result.scrubbed_path,
+	// 				destinationPath: filePath,
+	// 			});
+	// 		} else if (result.scrubbed_data) {
+	// 			// Small files: decode base64
+	// 			const binaryString = atob(result.scrubbed_data);
+	// 			const bytes = new Uint8Array(binaryString.length);
+	// 			for (let i = 0; i < binaryString.length; i++) {
+	// 				bytes[i] = binaryString.charCodeAt(i);
+	// 			}
+	// 			await writeFile(filePath, bytes);
+	// 		}
+	// 	} catch (e) {
+	// 		console.error("Failed to save file: ", e);
+	// 		error = `Failed to save file: ${e}`;
+	// 	}
+	// }
+	async function saveFile(result: ProcessResult) {
+		const unlisten = await listen("save-progress", (event) => {
+			const { processed, total } = event.payload as {
+				processed: number;
+				total: number;
+			};
+
+			const percentage = Math.round((processed / total) * 100);
+			console.log(
+				`Progress: ${percentage}% - ${processed} / ${total} bytes`,
+			);
+
+			// Update progress bar / UI states
+		});
+
 		try {
-			// Open save dialog
 			const filePath = await save({
 				defaultPath: result.file_name,
 				filters: [
 					{
-						name: "Scrubbed File",
+						name: `${result.file_name}_scrubbed`,
 						extensions: [result.file_type || "csv"],
 					},
 				],
@@ -282,30 +332,34 @@
 			if (!filePath) return;
 
 			if (result.scrubbed_path) {
-				// Large file: tell Rust to copy the temp file to the destination
 				await invoke("save_scrubbed_file", {
 					sourcePath: result.scrubbed_path,
 					destinationPath: filePath,
+					compress: false,
 				});
+
+				console.log(`Saved: ${filePath}`);
 			} else if (result.scrubbed_data) {
-				// Small files: decode base64
 				const binaryString = atob(result.scrubbed_data);
 				const bytes = new Uint8Array(binaryString.length);
 				for (let i = 0; i < binaryString.length; i++) {
 					bytes[i] = binaryString.charCodeAt(i);
 				}
+
 				await writeFile(filePath, bytes);
 			}
-		} catch (e) {
-			console.error("Failed to save file: ", e);
-			error = `Failed to save file: ${e}`;
+		} catch (error) {
+			console.error("Save failed: ", error);
+			error = `Failed to save file: ${error}`;
+		} finally {
+			unlisten();
 		}
 	}
 
-	function downloadAllFiles() {
+	function saveAllFiles() {
 		results.forEach((result) => {
 			if (result.success) {
-				downloadFile(result);
+				saveFile(result);
 			}
 		});
 	}
@@ -442,10 +496,10 @@
 			<!-- Cancel Button -->
 			<div class="mt-6 text-center">
 				<Button
-					onclick={cancelProcessing}
+					onclick={cancelOperation}
 					variant="destructive"
 					disabled={isCancelling}
-					class="transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+					class="transition-colors disabled:opacity-50 disabled:cursor-not-allowed hover:cursor-pointer"
 				>
 					{isCancelling ? "Cancelling..." : "Cancel Processing"}
 				</Button>
@@ -748,8 +802,8 @@
 		{:else if currentStep === "results"}
 			<ResultsPanel
 				{results}
-				onDownload={downloadFile}
-				onDownloadAll={downloadAllFiles}
+				onDownload={saveFile}
+				onDownloadAll={saveAllFiles}
 				onReset={reset}
 				onBack={goBack}
 			/>

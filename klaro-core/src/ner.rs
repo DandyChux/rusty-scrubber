@@ -71,7 +71,7 @@ impl NerEntityType {
     /// Map a BIO label name (without B-/I- prefix) to a NerEntityType
     fn from_label(label: &str) -> Option<Self> {
         match label {
-            "FIRSTNAME" => Some(Self::FirstName),
+            "FIRSTNAME" | "PER" | "PERSON" => Some(Self::FirstName),
             "LASTNAME" => Some(Self::LastName),
             "MIDDLENAME" => Some(Self::MiddleName),
             "PREFIX" => Some(Self::Prefix),
@@ -79,7 +79,7 @@ impl NerEntityType {
             "PHONENUMBER" => Some(Self::PhoneNumber),
             "USERNAME" => Some(Self::Username),
             "URL" => Some(Self::Url),
-            "STREET" => Some(Self::Street),
+            "STREET" | "LOC" | "LOCATION" => Some(Self::Street),
             "SECONDARYADDRESS" => Some(Self::SecondaryAddress),
             "CITY" => Some(Self::City),
             "STATE" => Some(Self::State),
@@ -102,7 +102,7 @@ impl NerEntityType {
             "GENDER" => Some(Self::Gender),
             "SEX" => Some(Self::Sex),
             "AGE" => Some(Self::Age),
-            "COMPANYNAME" => Some(Self::CompanyName),
+            "COMPANYNAME" | "ORG" | "ORGANIZATION" => Some(Self::CompanyName),
             _ => None,
         }
     }
@@ -142,24 +142,17 @@ pub struct NerModel {
 
 impl NerModel {
     /// Load model from bundled resources
-    pub fn load(app_handle: &tauri::AppHandle) -> Result<Self, String> {
-        use tauri::Manager;
+    pub fn load(model_dir: &std::path::Path) -> Result<Self, String> {
+        // #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // let device = Device::new_metal(0).unwrap_or(Device::Cpu);
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let device = Device::new_metal(0).unwrap_or(Device::Cpu);
-
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        // #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        // let device = Device::Cpu;
         let device = Device::Cpu;
 
-        // Resolve resource paths
-        let resource_dir = app_handle
-            .path()
-            .resolve("resources/models/ner", tauri::path::BaseDirectory::Resource)
-            .map_err(|e| format!("Failed to resolve resource path: {}", e))?;
-
-        let config_path = resource_dir.join("config.json");
-        let weights_path = resource_dir.join("model.safetensors");
-        let tokenizer_path = resource_dir.join("tokenizer.json");
+        let config_path = model_dir.join("config.json");
+        let weights_path = model_dir.join("model.safetensors");
+        let tokenizer_path = model_dir.join("tokenizer.json");
 
         // Verify files exist
         for (name, path) in [
@@ -172,7 +165,7 @@ impl NerModel {
             }
         }
 
-        println!("Loading model from {:?}", resource_dir);
+        println!("Loading model from {:?}", model_dir);
 
         // Load and parse config
         let config_str = std::fs::read_to_string(&config_path)
@@ -330,7 +323,7 @@ impl NerModel {
 
         // Flatten into contiguous buffers for tensor creation
         let mut all_input_ids: Vec<u32> = Vec::with_capacity(batch_size * max_len);
-        let mut all_attention_mask: Vec<f32> = Vec::with_capacity(batch_size * max_len);
+        let mut all_attention_mask: Vec<u32> = Vec::with_capacity(batch_size * max_len);
 
         for encoding in &encodings {
             let ids = encoding.get_ids();
@@ -338,12 +331,12 @@ impl NerModel {
             let len = ids.len().min(max_len);
 
             all_input_ids.extend_from_slice(&ids[..len]);
-            all_attention_mask.extend(mask[..len].iter().map(|&x| x as f32));
+            all_attention_mask.extend(mask[..len].iter().map(|&x| x as u32));
 
             // Pad to max len
             let pad = max_len - len;
             all_input_ids.extend(std::iter::repeat(0u32).take(pad));
-            all_attention_mask.extend(std::iter::repeat(0f32).take(pad));
+            all_attention_mask.extend(std::iter::repeat(0u32).take(pad));
         }
 
         // Build 2D tensors: [batch_size, max_len]
@@ -354,6 +347,11 @@ impl NerModel {
         let attention_mask_tensor =
             Tensor::from_slice(&all_attention_mask, (batch_size, max_len), &self.device)
                 .map_err(|e| format!("Failed to create batch mask tensor: {}", e))?;
+
+        let attention_mask_tensor = attention_mask_tensor
+            .eq(0u32)
+            .and_then(|t| t.reshape((batch_size, 1, 1, max_len)))
+            .map_err(|e| format!("Failed to reshape batch mask tensor: {}", e))?;
 
         // Wrap forward pass in autoreleasepool to prevent Metal memory leak
         // (see: https://github.com/huggingface/candle/issues/2271)
@@ -374,20 +372,27 @@ impl NerModel {
                 .to_vec1()
                 .map_err(|e| format!("Failed to convert predictions: {}", e))?;
 
-            let probs = all_probs
+            let probs_vec: Vec<Vec<f32>> = all_probs
                 .get(batch_idx)
-                .map_err(|e| format!("Failed to get probs for item {}: {}", batch_idx, e))?;
+                .map_err(|e| format!("Failed to get probs for item {}: {}", batch_idx, e))?
+                .to_vec2()
+                .map_err(|e| format!("Failed to convert probs: {}", e))?;
 
             let offsets = encodings[batch_idx].get_offsets();
             let seq_len = encodings[batch_idx].get_ids().len().min(max_len);
 
-            let entities =
-                self.extract_entities(text, &predictions[..seq_len], &probs, &offsets[..seq_len])?;
+            let entities = self.extract_entities(
+                text,
+                &predictions[..seq_len],
+                &probs_vec,
+                &offsets[..seq_len],
+            )?;
+
             results[*orig_idx] = entities;
         }
 
         // Force cleanup of intermediate tensors to prevent memory buildup
-        let _ = self.device.synchronize();
+        // let _ = self.device.synchronize();
 
         Ok(results)
     }
@@ -423,7 +428,7 @@ impl NerModel {
         &self,
         text: &str,
         predictions: &[u32],
-        probs: &Tensor,
+        probs: &[Vec<f32>],
         offsets: &[(usize, usize)],
     ) -> Result<Vec<NerEntity>, String> {
         let mut entities = Vec::new();
@@ -449,7 +454,7 @@ impl NerModel {
             let confidence: f32 = probs
                 .get(i)
                 .and_then(|row| row.get(pred_id as usize))
-                .and_then(|t| t.to_scalar())
+                .copied()
                 .unwrap_or(0.0);
 
             match label.entity_type {
@@ -513,9 +518,9 @@ impl NerModel {
 static NER_MODEL: OnceLock<Result<NerModel, String>> = OnceLock::new();
 
 /// Initialize NER (call once during app startup)
-pub fn initialize_ner(app_handle: &tauri::AppHandle) -> Result<&'static NerModel, String> {
+pub fn initialize_ner(model_dir: &std::path::Path) -> Result<&'static NerModel, String> {
     NER_MODEL
-        .get_or_init(|| NerModel::load(app_handle))
+        .get_or_init(|| NerModel::load(model_dir))
         .as_ref()
         .map_err(|e| e.clone())
 }

@@ -1,23 +1,25 @@
-use crate::file_parser::{FileContent, FileParser, FileType, TabularData, content_to_csv};
-use crate::license::VersionLimits;
-use crate::pii_detector::{PiiDetector, PiiMatch, PiiType};
-use crate::scrubber::{ScrubConfig, ScrubMethod, Scrubber};
-use crate::streaming::{
-    ProcessingProgress, ProcessingStats as StreamingStats, StreamingProcessor, TempFile,
-};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use crossbeam::channel::unbounded;
+use klaro_core::file_parser::{FileContent, FileParser, TabularData, content_to_csv};
+use klaro_core::license::VersionLimits;
+use klaro_core::pii_detector::{PiiDetector, PiiMatch, PiiType};
+use klaro_core::scrubber::{ScrubConfig, ScrubMethod, Scrubber};
+use klaro_core::streaming::{ProcessingProgress, StreamingProcessor, TempFile};
 use luxpool::{DynamicQueue, ThreadPool};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::BufReader;
+use std::os::unix::fs::MetadataExt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::time::Duration;
 use tauri::{Emitter, Manager};
 
-// Threshold for using streaming vs in-memory processing (10 MB)
-const STREAMING_THRESHOLD: usize = 10 * 1024 * 1024;
+// Use in-memoty for small/medium files (< 50MB), streaming for huge ones
+// const STREAMING_THRESHOLD: usize = 50 * 1024 * 1024;
+const STREAMING_THRESHOLD: usize = 50_000_000; // 50 MB
 
-// Global cancellation flag - set by cancel_processing, checked during row loops
+// Global cancellation flag - set by cancel_operation, checked during row loops
 static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
 
 // ============================================================================
@@ -108,7 +110,7 @@ pub struct ProgressPayload {
 // ============================================================================
 
 fn is_cancelled() -> bool {
-    CANCEL_FLAG.load(Ordering::Relaxed)
+    CANCEL_FLAG.load(Ordering::SeqCst)
 }
 
 fn parse_pii_types(types: &[String], limits: &VersionLimits) -> Result<Vec<PiiType>, String> {
@@ -226,10 +228,55 @@ fn process_tabular(
         ));
     }
 
-    // Detect columns where headers indicate PII content
-    // let name_columns = detect_name_columns(&data.headers);
-    // let address_columns = detect_address_columns(&data.headers);
-    // let org_columns = detect_org_columns(&data.headers);
+    // Create header-to-column-index map (first column per header is used if duplicated)
+    let mut col_idx_map = HashMap::new();
+    if let Some(headers) = &data.headers {
+        for (i, h) in headers.iter().enumerate() {
+            // Store the last index seen for each header name (so it wins if there are duplicates)
+            col_idx_map.insert(h.clone(), i);
+        }
+    }
+
+    // ================================================================
+    // Candidate Column Detection for NER
+    // ================================================================
+
+    const NAME_COL_KEYWORDS: [&str; 8] = [
+        "name",
+        "first name",
+        "last name",
+        "full name",
+        "guest",
+        "visitor",
+        "person",
+        "member",
+    ];
+
+    let mut candidate_name_col_indices = Vec::new();
+    if let Some(headers) = &data.headers {
+        for h in headers.iter() {
+            let h_string = h.to_lowercase();
+            let h_lower: Vec<_> = h_string.split_whitespace().collect();
+            let lower_str = h_lower.join(" ");
+
+            if NAME_COL_KEYWORDS.iter().any(|k| lower_str.contains(*k)) {
+                // Look up the column index for this header
+                if let Some(&idx) = col_idx_map.get(h) {
+                    candidate_name_col_indices.push(idx);
+                }
+            }
+        }
+    }
+
+    // Remove duplicates and sort by index
+    candidate_name_col_indices.sort_unstable();
+    candidate_name_col_indices.dedup();
+
+    println!(
+        "Detected {} candidate name columns (by header): {:?}",
+        candidate_name_col_indices.len(),
+        candidate_name_col_indices
+    );
 
     // ================================================================
     // Phase 1: Parallel regex detection + NER row preparation
@@ -237,14 +284,18 @@ fn process_tabular(
 
     struct RowPrep {
         cell_regex_matches: Vec<Vec<PiiMatch>>,
-        joined_string: String,
-        cell_offsets: Vec<(usize, usize)>,
     }
 
     let pool = app_handle
         .expect("AppHandle required for luxpool pool")
         .state::<ThreadPool>()
         .inner();
+
+    let phase1_start = std::time::Instant::now();
+    println!(
+        "Starting Phase 1: Regex detection for {} rows...",
+        total_rows
+    );
 
     let separator = " | ";
 
@@ -256,7 +307,7 @@ fn process_tabular(
     }
 
     let queue = Arc::new(DynamicQueue::new(batch_indices));
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = unbounded();
 
     pool.scope(|s| {
         for _ in 0..num_workers {
@@ -272,25 +323,7 @@ fn process_tabular(
                         let cell_regex_matches: Vec<Vec<PiiMatch>> =
                             row.iter().map(|cell| detector.detect_regex(cell)).collect();
 
-                        let mut joined = String::new();
-                        let mut cell_offsets = Vec::with_capacity(row.len());
-
-                        if detector.uses_ner() {
-                            for (idx, cell) in row.iter().enumerate() {
-                                if idx > 0 {
-                                    joined.push_str(separator)
-                                }
-                                let start_idx = joined.len();
-                                joined.push_str(cell);
-                                cell_offsets.push((start_idx, joined.len()));
-                            }
-                        }
-
-                        preps.push(RowPrep {
-                            cell_regex_matches,
-                            joined_string: joined,
-                            cell_offsets,
-                        });
+                        preps.push(RowPrep { cell_regex_matches });
                     }
 
                     let _ = tx_clone.send((start, preps));
@@ -304,6 +337,8 @@ fn process_tabular(
     let mut chunks: Vec<(usize, Vec<RowPrep>)> = rx.iter().collect();
     chunks.sort_by_key(|(start_idx, _)| *start_idx);
     let row_preps: Vec<RowPrep> = chunks.into_iter().flat_map(|(_, preps)| preps).collect();
+
+    println!("Phase 1 complete! Took: {:?}", phase1_start.elapsed());
 
     if is_cancelled() {
         return Err("Processing cancelled".to_string());
@@ -326,46 +361,61 @@ fn process_tabular(
     // Phase 2: Batched NER inference
     // ================================================================
 
-    let ner_results: Vec<Vec<PiiMatch>> = if ner_enabled {
-        let joined_refs: Vec<&str> = row_preps
-            .iter()
-            .map(|rp| rp.joined_string.as_str())
-            .collect();
+    let mut unique_cells = std::collections::HashSet::new();
 
-        // Process in progress-friendly chunks; detect_ner handles
-        // sub-batching to the model's optimal batch size internally
-        const NER_PROGRESS_CHUNK: usize = 256;
-        let mut all_ner: Vec<Vec<PiiMatch>> = Vec::with_capacity(total_rows);
-
-        for chunk in joined_refs.chunks(NER_PROGRESS_CHUNK) {
-            if is_cancelled() {
-                return Err("Processing cancelled".to_string());
-            }
-
-            all_ner.extend(detector.detect_ner(chunk));
-
-            if let Some(handle) = app_handle {
-                let done = all_ner.len();
-                let percent = 25.0 + (done as f32 / total_rows as f32) * 55.0;
-                let _ = handle.emit(
-                    "processing-progress",
-                    ProgressPayload {
-                        phase: "ner_scanning".to_string(),
-                        rows_processed: done,
-                        total_rows,
-                        pii_found: 0,
-                        percent,
-                    },
-                );
+    if candidate_name_col_indices.is_empty() {
+        // Fallback to all cells if no headers matched
+        for row in &data.rows {
+            for cell in row {
+                let cell_str = cell.as_str();
+                if cell_str.len() >= 3
+                    && cell_str.len() <= 200
+                    && cell_str.chars().any(|c| c.is_alphabetic())
+                {
+                    unique_cells.insert(cell_str);
+                }
             }
         }
-        all_ner
     } else {
-        vec![Vec::new(); total_rows]
-    };
+        // Only sample candidate columns
+        for row in &data.rows {
+            for col_idx in &candidate_name_col_indices {
+                if *col_idx < row.len() {
+                    let cell_str = row[*col_idx].as_str();
+                    if cell_str.len() >= 3
+                        && cell_str.len() <= 200
+                        && cell_str.chars().any(|c| c.is_alphabetic())
+                    {
+                        unique_cells.insert(cell_str);
+                    }
+                }
+            }
+        }
+    }
+
+    let unique_cells_vec: Vec<&str> = unique_cells.into_iter().collect();
+    let total_unique = unique_cells_vec.len();
+
+    const NER_PROGRESS_CHUNK: usize = 256;
+    for chunk in unique_cells_vec.chunks(NER_PROGRESS_CHUNK) {
+        let _ = detector.detect_ner(chunk);
+    }
 
     if is_cancelled() {
         return Err("Processing cancelled".to_string());
+    }
+
+    if let Some(handle) = app_handle {
+        let _ = handle.emit(
+            "processing-progress",
+            ProgressPayload {
+                phase: "ner_complete".to_string(),
+                rows_processed: total_unique,
+                total_rows: total_unique,
+                pii_found: 0,
+                percent: 57.0, // Moved from 25+25 to indicate NER complete
+            },
+        );
     }
 
     // ================================================================
@@ -390,7 +440,7 @@ fn process_tabular(
 
     // Setup Queue and Channel
     let scrub_queue = Arc::new(DynamicQueue::new(phase3_indices));
-    let (tx_scrub, rx_scrub) = mpsc::channel::<ChunkResult>();
+    let (tx_scrub, rx_scrub) = unbounded::<ChunkResult>();
 
     // Dispatch the workers
     pool.scope(|s| {
@@ -400,8 +450,7 @@ fn process_tabular(
 
             // We borrow the local buffers cleanly into the scoped threads
             let rows_ref = &data.rows;
-            let preps_ref = &row_preps;
-            let ner_ref = &ner_results;
+            let preps_ref: &[RowPrep] = &row_preps;
 
             s.spawn(move || {
                 while let Some((start, end)) = queue_clone.pop() {
@@ -411,25 +460,14 @@ fn process_tabular(
                     let mut local_rows_affected = 0usize;
                     let mut local_cells_affected = 0usize;
 
-                    for ((row, prep), ner_matches) in rows_ref[start..end]
+                    for (row, prep) in rows_ref[start..end]
                         .iter()
                         .zip(preps_ref[start..end].iter())
-                        .zip(ner_ref[start..end].iter())
                     {
                         let mut cell_ner: Vec<Vec<PiiMatch>> = vec![Vec::new(); row.len()];
                         if ner_enabled {
-                            for nm in ner_matches {
-                                for (ci, &(cs, ce)) in prep.cell_offsets.iter().enumerate() {
-                                    if nm.start >= cs && nm.end <= ce {
-                                        cell_ner[ci].push(PiiMatch {
-                                            pii_type: nm.pii_type.clone(),
-                                            value: nm.value.clone(),
-                                            start: nm.start - cs,
-                                            end: nm.end - cs,
-                                        });
-                                        break;
-                                    }
-                                }
+                            for (ci, cell) in row.iter().enumerate() {
+                                cell_ner[ci] = detector.get_cached_ner(cell);
                             }
                         }
 
@@ -493,9 +531,6 @@ fn process_tabular(
         }
     }
 
-    stats.rows_processed = total_rows;
-    stats.pii_by_type = pii_counts;
-
     if let Some(handle) = app_handle {
         let _ = handle.emit(
             "processing-progress",
@@ -536,7 +571,8 @@ fn process_text(
     // ----------------------------------------------------------------
     // Choose serial vs parallel based on line count + app_handle
     // ----------------------------------------------------------------
-    if line_count <= 500 || app_handle.is_none() {
+    let should_use_serial = app_handle.is_none() || (line_count <= 500 && text.len() <= 1_000_000);
+    if should_use_serial {
         // ============================================================
         // Serial path (small texts or no app_handle)
         // ============================================================
@@ -675,7 +711,7 @@ fn process_text(
         }
 
         let queue = Arc::new(DynamicQueue::new(chunk_indices));
-        let (tx, rx) = mpsc::channel::<ChunkResult>();
+        let (tx, rx) = unbounded::<ChunkResult>();
 
         pool.scope(|s| {
             for _ in 0..num_workers {
@@ -823,8 +859,8 @@ fn make_error_result(file_name: String, file_type: &str, error: String) -> Proce
 // ============================================================================
 
 #[tauri::command]
-pub fn cancel_processing() {
-    CANCEL_FLAG.store(true, Ordering::Relaxed);
+pub fn cancel_operation() {
+    CANCEL_FLAG.store(true, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -890,7 +926,7 @@ pub fn validate_files(file_sizes: Vec<u64>, file_count: usize) -> Result<(), Str
 #[tauri::command]
 pub async fn process_file(app_handle: tauri::AppHandle, request: ProcessRequest) -> ProcessResult {
     // Reset cancellation flag at the start of each run
-    CANCEL_FLAG.store(false, Ordering::Relaxed);
+    CANCEL_FLAG.store(false, Ordering::SeqCst);
 
     let limits = VersionLimits::current();
 
@@ -941,7 +977,10 @@ pub async fn process_file(app_handle: tauri::AppHandle, request: ProcessRequest)
 
         let file_extension = get_file_extension(&request.file_name);
         let use_streaming = file_size > STREAMING_THRESHOLD as u64
-            && (file_extension == "csv" || file_extension == "txt");
+            && matches!(
+                file_extension.as_str(),
+                "csv" | "txt" | "json" | "xlsx" | "xls"
+            );
 
         if use_streaming {
             process_file_streaming(
@@ -989,20 +1028,31 @@ fn process_file_streaming(
     let pool = app_handle.state::<ThreadPool>().inner();
     let processor = StreamingProcessor::new(detector, scrubber, limits.clone());
 
-    let (progress_tx, progress_rx) = mpsc::channel::<ProcessingProgress>();
+    let (progress_tx, progress_rx) = unbounded::<ProcessingProgress>();
     let progress_handle = app_handle.clone();
-    pool.execute(move || {
-        while let Ok(progress) = progress_rx.recv() {
-            let _ = progress_handle.emit(
-                "processing-progress",
-                ProgressPayload {
-                    phase: progress.current_phase,
-                    rows_processed: progress.rows_processed,
-                    total_rows: 0,
-                    pii_found: progress.pii_found,
-                    percent: progress.percent_complete,
-                },
-            );
+
+    std::thread::spawn(move || {
+        loop {
+            match progress_rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(progress) => {
+                    // Update UI with this batch
+                    let _ = progress_handle.emit(
+                        "processing-progress",
+                        ProgressPayload {
+                            phase: progress.current_phase,
+                            rows_processed: progress.rows_processed,
+                            total_rows: 0,
+                            pii_found: progress.pii_found,
+                            percent: progress.percent_complete,
+                        },
+                    );
+                }
+                Err(crossbeam::channel::RecvTimeoutError::Timeout) => {
+                    // No message yet - keep polling
+                    std::thread::yield_now();
+                }
+                Err(crossbeam::channel::RecvTimeoutError::Disconnected) => break,
+            }
         }
     });
 
@@ -1024,11 +1074,27 @@ fn process_file_streaming(
     let output_path = output_temp.path();
 
     let stats = match file_extension.as_str() {
-        "csv" => processor.process_csv_streaming(input_path, output_path, Some(progress_tx), pool),
-        "txt" | "json" => {
-            processor.process_text_streaming(input_path, output_path, Some(progress_tx), pool)
-        }
-        _ => processor.process_text_streaming(input_path, output_path, Some(progress_tx), pool),
+        "csv" => processor.process_csv_streaming(
+            input_path,
+            output_path,
+            Some(progress_tx),
+            pool,
+            &CANCEL_FLAG,
+        ),
+        "txt" | "json" => processor.process_text_streaming(
+            input_path,
+            output_path,
+            Some(progress_tx),
+            pool,
+            &CANCEL_FLAG,
+        ),
+        _ => processor.process_text_streaming(
+            input_path,
+            output_path,
+            Some(progress_tx),
+            pool,
+            &CANCEL_FLAG,
+        ),
     };
 
     match stats {
@@ -1274,10 +1340,78 @@ pub fn get_pii_types() -> Vec<PiiTypeInfo> {
     .collect()
 }
 
+#[derive(Clone, Serialize)]
+pub struct SaveProgress {
+    pub processed: u64,
+    pub total: u64,
+}
+
 #[tauri::command]
-pub fn save_scrubbed_file(source_path: String, destination_path: String) -> Result<(), String> {
-    std::fs::copy(&source_path, &destination_path)
-        .map_err(|e| format!("Failed to save file: {}", e))?;
+pub fn save_scrubbed_file(
+    window: tauri::Window,
+    source_path: String,
+    destination_path: String,
+    compress: Option<bool>,
+) -> Result<(), String> {
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::fs::File;
+    use std::io::{BufWriter, Read, Write};
+
+    // Read the scrubbed content
+    let mut input_file =
+        File::open(&source_path).map_err(|e| format!("Failed to open source file: {}", e))?;
+
+    let total_size = input_file
+        .metadata()
+        .map_err(|e| format!("Failed to get metadata: {}", e))?
+        .len();
+
+    let should_compress = destination_path.ends_with(".gz")
+        || destination_path.ends_with(".zip")
+        || compress.unwrap_or(false);
+
+    let output_file = File::create(&destination_path)
+        .map_err(|e| format!("Failed to create output file: {}", e))?;
+
+    // Write to output_file file
+    let mut writer: Box<dyn Write> = if should_compress {
+        Box::new(DeflateEncoder::new(output_file, Compression::default()))
+    } else {
+        Box::new(BufWriter::new(output_file))
+    };
+
+    // Stream the file in 64KB chunks
+    let mut buffer = [0u8; 65536];
+    let mut processed_bytes: u64 = 0;
+
+    loop {
+        let bytes_read = input_file
+            .read(&mut buffer)
+            .map_err(|e| format!("Failed to read source file: {}", e))?;
+
+        if bytes_read == 0 {
+            break;
+        }
+
+        writer
+            .write_all(&buffer[..bytes_read])
+            .map_err(|e| format!("Failed to write output file: {}", e))?;
+
+        processed_bytes += bytes_read as u64;
+
+        let _ = window.emit(
+            "save-progress",
+            SaveProgress {
+                processed: processed_bytes,
+                total: total_size,
+            },
+        );
+    }
+
+    writer
+        .flush()
+        .map_err(|e| format!("Failed to flush output file: {}", e))?;
 
     // Clean up the temp file after successful copy
     let _ = std::fs::remove_file(&source_path);

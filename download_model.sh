@@ -1,7 +1,7 @@
 #!/bin/bash
 
-mkdir -p src-tauri/resources/models/ner
-cd src-tauri/resources/models/ner
+mkdir -p klaro-gui/resources/models/ner
+cd klaro-gui/resources/models/ner
 
 # Download PII DistilBERT-NER model files from Hugging Face
 BASE_URL="https://huggingface.co/ab-ai/pii_model_based_on_distilbert/resolve/main"

@@ -1,0 +1,8 @@
+[package]
+name = "klaro-preprocess"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+klaro-core.workspace = true
+polars.workspace = true

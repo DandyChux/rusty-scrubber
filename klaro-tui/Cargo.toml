@@ -1,0 +1,10 @@
+[package]
+name = "klaro-tui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+crossterm.workspace = true
+klaro-core.workspace = true
+ratatui.workspace = true
+polars.workspace = true

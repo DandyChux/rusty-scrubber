@@ -1,0 +1,31 @@
+[package]
+name = "klaro-gui"
+version = "1.0.0"
+description = "A privacy-focused data scrubber that removes, hashes, or fakes PII"
+authors = ["Chukwuma Okoroji"]
+license = "MIT"
+edition = "2024"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+klaro-core.workspace = true
+tauri.workspace = true
+tauri-plugin-dialog.workspace = true
+tauri-plugin-fs.workspace = true
+tauri-plugin-shell.workspace = true
+luxpool.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+crossbeam.workspace = true
+flate2.workspace = true
+
+[features]
+default = ["pro"]
+lite = ["klaro-core/lite"]
+pro = ["klaro-core/pro"]
+custom-protocol = ["tauri/custom-protocol"]
+lite-release = ["lite", "custom-protocol"]
+pro-release = ["pro", "custom-protocol"]
